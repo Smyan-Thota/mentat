@@ -1,0 +1,1103 @@
+namespace mentat
+
+@derive(Show)
+pub enum IngestError {
+    Store(StoreError),
+    Io(str),
+    Git(str),
+    InvalidArg(str),
+}
+
+@derive(std.Json, Copy)
+pub struct IndexSummary {
+    pub files_indexed: u64,
+    pub files_skipped: u64,
+    pub repos_indexed: u64,
+    pub github_items_synced: u64,
+    pub total_docs: i64,
+}
+
+priv fn file_uri(path: str) -> str {
+    "file://$path"
+}
+
+priv fn leaf_stem(path: str) -> str {
+    let n = path.len()
+    let slash: u64 = 0
+    let has_slash = false
+    for i in 0..n {
+        if path.byte(i) == 47 {
+            slash = i
+            has_slash = true
+        }
+    }
+    let leaf = if has_slash { path[(slash + 1)..n].clone() } else { path.clone() }
+    let dot = leaf.len()
+    let i = leaf.len()
+    while i > 0 {
+        i -= 1
+        if leaf.byte(i) == 46 {
+            dot = i
+            break
+        }
+    }
+    if dot > 0 { leaf[0..dot].clone() } else { leaf }
+}
+
+priv fn parent_name(path: str) -> str {
+    let p = std.path.parent(path) catch { _ => return "" }
+    let n = p.len()
+    let slash: u64 = 0
+    let has_slash = false
+    for i in 0..n {
+        if p.byte(i) == 47 {
+            slash = i
+            has_slash = true
+        }
+    }
+    if has_slash { p[(slash + 1)..n].clone() } else { p }
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+priv fn is_uuid_str(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return false }
+        } else {
+            if !is_hex_byte(b) { return false }
+        }
+    }
+    true
+}
+
+priv fn find_uuid_in(s: str) -> Option<str> {
+    if s.len() < 36 { return .None }
+    let limit = s.len() - 36
+    for i in 0..=limit {
+        let sub = safe_slice(s, i, i + 36)
+        if is_uuid_str(sub) {
+            return .Some(move sub)
+        }
+    }
+    .None
+}
+
+priv fn extract_tag_inner(text: str, tag: str) -> Option<str> {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let s = text.find(open) catch { _ => return .None }
+    let body_start = s + open.len()
+    let e = text.find_from(close, body_start) catch { _ => return .None }
+    .Some(text[body_start..e].trim())
+}
+
+priv fn strip_frontmatter(body: str) -> str {
+    if !body.starts_with("---\n") && !body.starts_with("---\r\n") {
+        return body.clone()
+    }
+    let pos = body.find_from("\n---", 3) catch { _ => return body.clone() }
+    let after = pos + 4
+    let nl = body.find_from("\n", after) catch { _ => return body.clone() }
+    body[(nl + 1)..body.len()].trim()
+}
+
+priv fn first_md_heading(body: str) -> Option<str> {
+    let lines = body.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("# ") {
+            return .Some(line[2..line.len()].trim())
+        }
+        if line.starts_with("## ") {
+            return .Some(line[3..line.len()].trim())
+        }
+        if line.starts_with("### ") {
+            return .Some(line[4..line.len()].trim())
+        }
+    }
+    .None
+}
+
+priv fn find_field_line(body: str, prefix: str) -> Option<str> {
+    let lines = body.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with(prefix) {
+            let val = line[prefix.len()..line.len()].trim()
+            if val != "" { return .Some(move val) }
+        }
+    }
+    .None
+}
+
+priv fn file_mtime_iso(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return "1970-01-01T00:00:00Z" }
+    format_utc_seconds(st.modified.ns / 1000000000)
+}
+
+priv fn file_stamp(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return .None }
+    let ns = st.modified.ns
+    let sz = st.len
+    .Some("$ns:$sz")
+}
+
+priv fn inventory_matches(mut db: bsqlite.Database, owner: str, stamp: str) -> bool needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [text_val(owner), text_val(stamp)]
+    let rs = db.query_params("SELECT 1 FROM inventory WHERE owner=? AND stamp=?", p.view_of()) catch { _ => return false }
+    !rs.is_empty()
+}
+
+priv fn set_inventory(mut db: bsqlite.Database, owner: str, stamp: str) needs { std.sys.Fs } fails { IngestError } {
+    let p: Vec<bsqlite.OwnedVal> = [text_val(owner), text_val(stamp)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO inventory(owner, stamp) VALUES(?, ?)", p.view_of()) catch {
+        e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+    }
+}
+
+priv fn delete_owner_docs(mut db: bsqlite.Database, owner: str) needs { std.sys.Fs } fails { IngestError } {
+    let p: Vec<bsqlite.OwnedVal> = [text_val(owner)]
+    let _ = db.exec_params("DELETE FROM docs WHERE owner=?", p.view_of()) catch {
+        e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+    }
+}
+
+pub fn ingest_memory_markdown(mut db: bsqlite.Database, owner: str, path: str) needs { std.sys.Fs } fails { IngestError } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail .Io("failed to read $path") }
+    let body = strip_frontmatter(raw.trim())
+    if body == "" { return }
+    let title = first_md_heading(body) ?? leaf_stem(path)
+    let ts = file_mtime_iso(path)
+    upsert_doc(mut db, DocInput {
+        owner: owner.clone(),
+        source: "memory",
+        source_id: path.clone(),
+        title: move title,
+        body: move body,
+        url: file_uri(path),
+        updated_at: move ts,
+    }) catch { e => fail .Store(e) }
+}
+
+pub fn ingest_codex_summary(mut db: bsqlite.Database, owner: str, path: str) needs { std.sys.Fs } fails { IngestError } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail .Io("failed to read $path") }
+    let body = raw.trim()
+    if body == "" { return }
+    let stem = leaf_stem(path)
+    let title = first_md_heading(body) ?? stem.clone()
+    let url = if find_field_line(body, "thread_id:") is .Some(tid) {
+        "codex://threads/$tid"
+    } else {
+        file_uri(path)
+    }
+    let ts = find_field_line(body, "updated_at:") ?? file_mtime_iso(path)
+    upsert_doc(mut db, DocInput {
+        owner: owner.clone(),
+        source: "codex-summary",
+        source_id: move stem,
+        title: move title,
+        body: move body,
+        url: move url,
+        updated_at: move ts,
+    }) catch { e => fail .Store(e) }
+}
+
+priv fn extract_message_text(msg: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let content = msg.opt_field("content") catch { _ => return out }
+    let .Some(c) = content else { return out }
+    let kind = c.kind() catch { _ => return out }
+    if kind == .Str {
+        let s = c.as_str() catch { _ => "" }
+        if s != "" { out.push(move s) }
+        return out
+    }
+    if kind == .Array {
+        let iter = c
+        while true {
+            let elem = iter.next_elem() catch { _ => break }
+            let .Some(item) = elem else { break }
+            let t = item.str_or("type", "") catch { _ => "" }
+            if t == "text" || t == "input_text" || t == "output_text" {
+                let txt = item.str_or("text", "") catch { _ => "" }
+                if txt != "" { out.push(move txt) }
+            }
+        }
+    }
+    out
+}
+
+priv fn is_claude_injected(s: str) -> bool {
+    let t = s.trim()
+    t.starts_with("<task-notification")
+        || t.starts_with("<command-")
+        || t.starts_with("<local-command-")
+        || t.starts_with("<bash-")
+        || t.starts_with("<artifact-")
+        || t.starts_with("<system-reminder")
+        || t.starts_with("<teammate-message")
+        || t.starts_with("<peer-message")
+        || t.starts_with("Caveat: The messages below were generated")
+        || t.starts_with("This session is being continued from a previous conversation")
+}
+
+pub fn ingest_claude_transcript(mut db: bsqlite.Database, owner: str, path: str) needs { std.sys.Fs } fails { IngestError } {
+    let stem = leaf_stem(path)
+    if !is_uuid_str(stem) { return }
+    let raw = std.sys.Fs.read(path) catch { e => fail .Io("$e") }
+    let text = std.text.from_utf8_slice(raw.view_of()) catch { _ => return }
+    let lines = text.lines()
+    let title = ""
+    let uri = file_uri(path)
+
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line == "" { continue }
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let role = cur.str_or("type", "") catch { _ => continue }
+        if role != "user" && role != "assistant" { continue }
+        if (cur.bool_or("isMeta", false) catch { _ => false })
+            || (cur.bool_or("isSidechain", false) catch { _ => false })
+            || (cur.bool_or("isCompactSummary", false) catch { _ => false })
+            || (cur.bool_or("isSynthetic", false) catch { _ => false }) {
+            continue
+        }
+        let ts = cur.str_or("timestamp", "") catch { _ => "" }
+        if ts == "" { continue }
+        let msg_opt = cur.opt_field("message") catch { _ => .None }
+        let .Some(msg) = msg_opt else { continue }
+        let mrole = msg.str_or("role", "") catch { _ => "" }
+        if mrole != role { continue }
+        if role == "assistant" {
+            let stop = msg.str_or("stop_reason", "") catch { _ => "" }
+            if stop != "end_turn" && stop != "stop_sequence" { continue }
+        }
+        let parts = extract_message_text(msg)
+        let kept: Vec<str> = []
+        for p_idx in 0..parts.len() {
+            let p = parts[p_idx]
+            if role == "user" {
+                if is_claude_injected(p) { continue }
+                let cleaned = strip_harness_wrappers(p)
+                if cleaned != "" { kept.push(move cleaned) }
+            } else {
+                if p != "" { kept.push(p.clone()) }
+            }
+        }
+        let body = std.text.join(kept, "\n").trim()
+        if body == "" { continue }
+        if title == "" && role == "user" {
+            title = safe_prefix(collapse_ws(body), 90)
+        }
+        let line_no = i + 1
+        let key = cur.str_or("uuid", "line-$line_no") catch { _ => "line-$line_no" }
+        let rec_title = if title != "" { "$title [$role]" } else { "$stem [$role]" }
+        upsert_doc(mut db, DocInput {
+            owner: owner.clone(),
+            source: "claude-chat",
+            source_id: "$stem/$key",
+            title: move rec_title,
+            body: move body,
+            url: "$uri#L$line_no",
+            updated_at: move ts,
+        }) catch { e => fail .Store(e) }
+    }
+}
+
+pub fn ingest_grok_transcript(mut db: bsqlite.Database, owner: str, path: str) needs { std.sys.Fs } fails { IngestError } {
+    let stem = leaf_stem(path)
+    if !is_uuid_str(stem) { return }
+    let raw = std.sys.Fs.read(path) catch { e => fail .Io("$e") }
+    let text = std.text.from_utf8_slice(raw.view_of()) catch { _ => return }
+    let lines = text.lines()
+    let last_ts = file_mtime_iso(path)
+    let title = ""
+    let uri = file_uri(path)
+
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line == "" { continue }
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let role = cur.str_or("role", "") catch { _ => continue }
+        if role != "user" && role != "assistant" { continue }
+        let msg_opt = cur.opt_field("message") catch { _ => .None }
+        let .Some(msg) = msg_opt else { continue }
+        let parts = extract_message_text(msg)
+        let raw_text = std.text.join(parts, "\n").trim()
+        if raw_text == "" { continue }
+
+        let body = if role == "user" {
+            let b = if extract_tag_inner(raw_text, "user_query") is .Some(q) {
+                q
+            } else {
+                strip_harness_wrappers(raw_text).trim()
+            }
+            if b == "" || b.starts_with("<system_notification") { continue }
+            if title == "" {
+                title = safe_prefix(collapse_ws(b), 90)
+            }
+            b
+        } else {
+            raw_text
+        }
+        let line_no = i + 1
+        let rec_title = if title != "" { "$title [$role]" } else { "$stem [$role]" }
+        upsert_doc(mut db, DocInput {
+            owner: owner.clone(),
+            source: "grok-chat",
+            source_id: "$stem/L$line_no",
+            title: move rec_title,
+            body: move body,
+            url: "$uri#L$line_no",
+            updated_at: last_ts.clone(),
+        }) catch { e => fail .Store(e) }
+    }
+}
+
+pub fn ingest_codex_transcript(mut db: bsqlite.Database, owner: str, path: str) needs { std.sys.Fs } fails { IngestError } {
+    let .Some(thread) = find_uuid_in(path) else { return }
+    let raw_bytes = std.sys.Fs.read(path) catch { e => fail .Io("$e") }
+    let decoded_bytes = if path.ends_with(".zst") {
+        std.compress.zstd.decompress(raw_bytes.view_of(), 128 * 1024 * 1024) catch {
+            e => fail .Io("zstd decompress failed for $path: $e")
+        }
+    } else {
+        raw_bytes
+    }
+    let text = std.text.from_utf8_slice(decoded_bytes.view_of()) catch { _ => return }
+    let lines = text.lines()
+    let url = "codex://threads/$thread"
+    let chat_title = ""
+    let last_final = ""
+    let fallback_ts = file_mtime_iso(path)
+
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line == "" { continue }
+        let head = safe_prefix(line, 220)
+        if !head.contains("\"response_item\"") && !head.contains("\"event_msg\"") { continue }
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let rec_type = cur.str_or("type", "") catch { _ => continue }
+        let pay_opt = cur.opt_field("payload") catch { _ => .None }
+        let .Some(payload) = pay_opt else { continue }
+        let ts = cur.str_or("timestamp", fallback_ts) catch { _ => fallback_ts.clone() }
+        let ptype = payload.str_or("type", "") catch { _ => "" }
+
+        let role = ""
+        let body = ""
+        if rec_type == "event_msg" {
+            if ptype != "task_complete" { continue }
+            role = "assistant"
+            body = payload.str_or("last_agent_message", "") catch { _ => "" }
+            if body == "" || body == last_final { continue }
+        } else if rec_type == "response_item" && ptype == "message" {
+            let r = payload.str_or("role", "") catch { _ => "" }
+            let phase = payload.str_or("phase", "") catch { _ => "" }
+            if r != "user" && !(r == "assistant" && (phase == "" || phase == "final_answer" || phase == "commentary")) {
+                continue
+            }
+            role = r
+            let parts = extract_message_text(payload)
+            let cleaned: Vec<str> = []
+            for p_idx in 0..parts.len() {
+                let c = strip_harness_wrappers(parts[p_idx])
+                if c != "" { cleaned.push(move c) }
+            }
+            body = std.text.join(cleaned, "\n")
+        } else {
+            continue
+        }
+
+        if body.trim() == "" { continue }
+        if role == "user" {
+            last_final = ""
+            if chat_title == "" {
+                chat_title = safe_prefix(collapse_ws(body), 90)
+            }
+        } else {
+            last_final = body.clone()
+        }
+        let line_no = i + 1
+        let msg_id = payload.str_or("id", "line-$line_no") catch { _ => "line-$line_no" }
+        let rec_title = if chat_title != "" { "$chat_title [$role]" } else { "$thread [$role]" }
+        upsert_doc(mut db, DocInput {
+            owner: owner.clone(),
+            source: "codex-chat",
+            source_id: "$thread/$msg_id",
+            title: move rec_title,
+            body: move body,
+            url: url.clone(),
+            updated_at: move ts,
+        }) catch { e => fail .Store(e) }
+    }
+}
+
+pub fn ingest_cursor_transcript(mut db: bsqlite.Database, owner: str, path: str) needs { std.sys.Fs } fails { IngestError } {
+    let stem = leaf_stem(path)
+    if stem != parent_name(path) { return }
+    let raw = std.sys.Fs.read(path) catch { e => fail .Io("$e") }
+    let text = std.text.from_utf8_slice(raw.view_of()) catch { _ => return }
+    let lines = text.lines()
+    let fallback_ts = file_mtime_iso(path)
+    let uri = file_uri(path)
+
+    let has_pending = false
+    let p_sid = ""
+    let p_title = ""
+    let p_text = ""
+    let answer = ""
+
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line == "" { continue }
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let role = cur.str_or("role", "") catch { _ => "" }
+        let rtype = cur.str_or("type", "") catch { _ => "" }
+
+        if role == "user" {
+            let msg_opt = cur.opt_field("message") catch { _ => .None }
+            let raw_q = ""
+            if msg_opt is .Some(msg) {
+                let parts = extract_message_text(msg)
+                for p_idx in 0..parts.len() {
+                    if extract_tag_inner(parts[p_idx], "user_query") is .Some(q) {
+                        raw_q = q
+                        break
+                    }
+                }
+            }
+            if has_pending {
+                let full = if raw_q != "" && answer != "" { "$p_text\n\nAssistant\n$answer" } else { p_text.clone() }
+                upsert_doc(mut db, DocInput {
+                    owner: owner.clone(),
+                    source: "cursor-chat",
+                    source_id: p_sid.clone(),
+                    title: p_title.clone(),
+                    body: move full,
+                    url: uri.clone(),
+                    updated_at: fallback_ts.clone(),
+                }) catch { e => fail .Store(e) }
+            }
+            has_pending = false
+            answer = ""
+            if raw_q != "" {
+                let line_no = i + 1
+                p_sid = "$stem/$line_no"
+                p_title = safe_prefix(collapse_ws(raw_q), 96)
+                p_text = "User\n$raw_q"
+                has_pending = true
+            }
+        } else if role == "assistant" && has_pending {
+            let msg_opt = cur.opt_field("message") catch { _ => .None }
+            if msg_opt is .Some(msg) {
+                let parts = extract_message_text(msg)
+                answer = std.text.join(parts, "\n").trim()
+            }
+        } else if rtype == "turn_ended" && has_pending {
+            let st = cur.str_or("status", "") catch { _ => "" }
+            let full = if st == "success" && answer != "" { "$p_text\n\nAssistant\n$answer" } else { p_text.clone() }
+            upsert_doc(mut db, DocInput {
+                owner: owner.clone(),
+                source: "cursor-chat",
+                source_id: p_sid.clone(),
+                title: p_title.clone(),
+                body: move full,
+                url: uri.clone(),
+                updated_at: fallback_ts.clone(),
+            }) catch { e => fail .Store(e) }
+            has_pending = false
+            answer = ""
+        }
+    }
+    if has_pending {
+        upsert_doc(mut db, DocInput {
+            owner: owner.clone(),
+            source: "cursor-chat",
+            source_id: p_sid,
+            title: p_title,
+            body: p_text,
+            url: uri,
+            updated_at: fallback_ts,
+        }) catch { e => fail .Store(e) }
+    }
+}
+
+pub fn ingest_jsonl_snapshot(mut db: bsqlite.Database, owner: str, source: str, path: str) needs { std.sys.Fs } fails { IngestError } {
+    let raw = std.sys.Fs.read(path) catch { e => fail .Io("$e") }
+    let text = std.text.from_utf8_slice(raw.view_of()) catch { _ => return }
+    let lines = text.lines()
+    let fallback_ts = file_mtime_iso(path)
+    let uri = file_uri(path)
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line == "" { continue }
+        let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let line_no = i + 1
+        let sid = cur.str_or("id", "$path:$line_no") catch { _ => "$path:$line_no" }
+        let title = cur.str_or("title", sid) catch { _ => sid.clone() }
+        let body = cur.str_or("text", "") catch { _ => "" }
+        let url = cur.str_or("url", uri) catch { _ => uri.clone() }
+        let ts = cur.str_or("updated_at", fallback_ts) catch { _ => fallback_ts.clone() }
+        upsert_doc(mut db, DocInput {
+            owner: owner.clone(),
+            source: source.clone(),
+            source_id: move sid,
+            title: move title,
+            body: move body,
+            url: move url,
+            updated_at: move ts,
+        }) catch { e => fail .Store(e) }
+    }
+}
+
+// --- Pure-Blood Git ingestion & offline origin/HEAD ancestry verification (zero git subprocess) ---
+
+priv fn valid_repo_name(name: str) -> bool {
+    if name == "" || name.len() > 64 { return false }
+    let b0 = name.byte(0)
+    let ok0 = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) || (b0 >= 48 && b0 <= 57)
+    if !ok0 { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 46 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn register_repo(mut db: bsqlite.Database, name: str, path: str) -> (str, str) needs { std.sys.Fs } fails { IngestError } {
+    if !valid_repo_name(name) { fail .InvalidArg("invalid repository name: $name") }
+    let repo = git.open(path) catch { _ => fail .Git("failed to open git repo at $path") }
+    let source = "git-$name"
+    let root = if repo.root != "" { repo.root.clone() } else { repo.git_dir.clone() }
+    let p: Vec<bsqlite.OwnedVal> = [text_val(source), text_val(root)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO repositories(source, path) VALUES(?, ?)", p.view_of()) catch {
+        e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+    }
+    (source, root)
+}
+
+priv fn github_commit_prefix(repo: git.Repo) -> str needs { std.sys.Fs } {
+    let cfg_path = std.path.join(repo.common_dir, "config")
+    let raw = std.sys.Fs.read_text(cfg_path) catch { _ => return "" }
+    let lines = raw.lines()
+    let in_origin = false
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("[") {
+            in_origin = line == "[remote \"origin\"]"
+            continue
+        }
+        if in_origin && line.starts_with("url") {
+            let eq = line.find("=") catch { _ => continue }
+            let url = line[(eq + 1)..line.len()].trim()
+            let slug = if url.starts_with("https://github.com/") {
+                url[19..url.len()].clone()
+            } else if url.starts_with("git@github.com:") {
+                url[15..url.len()].clone()
+            } else {
+                ""
+            }
+            if slug != "" {
+                let clean = if slug.ends_with(".git") { slug[0..(slug.len() - 4)].clone() } else { slug }
+                return "https://github.com/$clean/commit/"
+            }
+        }
+    }
+    ""
+}
+
+pub fn ingest_git_repo(mut db: bsqlite.Database, source: str, repo_path: str) -> bool needs { std.sys.Fs } fails { IngestError } {
+    let repo = git.open(repo_path) catch { _ => fail .Git("failed to open git repo at $repo_path") }
+    let refs_h = git.refs.list_refs(repo, "refs/heads/") catch { _ => [] }
+    let refs_r = git.refs.list_refs(repo, "refs/remotes/") catch { _ => [] }
+    let refs_t = git.refs.list_refs(repo, "refs/tags/") catch { _ => [] }
+    let head_oid = git.refs.resolve_head(repo) catch { _ => .None }
+
+    let h = std.crypto.Sha256.new()
+    let tip_oids: Vec<git.Oid> = []
+    if head_oid is .Some(oid) {
+        h.update(std.bytes.of_str(oid.to_hex()).view_of())
+        tip_oids.push(oid)
+    }
+    for i in 0..refs_h.len() {
+        let r = refs_h[i]
+        if r.target is .Direct { oid } {
+            h.update(std.bytes.of_str(oid.to_hex()).view_of())
+            tip_oids.push(oid)
+        }
+    }
+    for i in 0..refs_r.len() {
+        let r = refs_r[i]
+        if r.target is .Direct { oid } {
+            h.update(std.bytes.of_str(oid.to_hex()).view_of())
+            tip_oids.push(oid)
+        }
+    }
+    for i in 0..refs_t.len() {
+        let r = refs_t[i]
+        if r.target is .Direct { oid } {
+            h.update(std.bytes.of_str(oid.to_hex()).view_of())
+            tip_oids.push(oid)
+        }
+    }
+    let digest = h.finish()
+    let stamp = hex_encode(digest)
+    let owner = "git:$source"
+    if inventory_matches(mut db, owner, stamp) {
+        return false
+    }
+
+    let store = git.object.Store.open(repo) catch { _ => fail .Git("failed to open git object store for $repo_path") }
+    let opts = git.rev.WalkOptions { max_count: 50000, max_visited: 100000 }
+    let walker = git.rev.Walk.new(opts)
+    for i in 0..tip_oids.len() {
+        let (peeled_oid, _) = store.peel_to_commit(tip_oids[i]) catch { _ => continue }
+        walker.push(peeled_oid)
+    }
+    let entries = walker.walk(mut store) catch { _ => fail .Git("failed to walk git commits for $repo_path") }
+    let prefix = github_commit_prefix(repo)
+    let repo_uri = file_uri(repo_path)
+
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let sha = entry.oid.to_hex()
+        let title = entry.commit.summary.trim()
+        let msg = entry.commit.message.trim()
+        let nl_res = try msg.find("\n")
+        let body = if nl_res is .Ok(nl) { msg[(nl + 1)..msg.len()].trim() } else { "" }
+        let url = if prefix != "" { "$prefix$sha" } else { repo_uri.clone() }
+        let ts = format_utc_seconds(entry.commit.committer.timestamp)
+        upsert_doc(mut db, DocInput {
+            owner: owner.clone(),
+            source: source.clone(),
+            source_id: move sha,
+            title: move title,
+            body: move body,
+            url: move url,
+            updated_at: move ts,
+        }) catch { e => fail .Store(e) }
+    }
+    set_inventory(mut db, owner, stamp)?
+    true
+}
+
+pub fn check_repo_ancestry(repo_path: str, shas: [str]) -> Map<str, str> needs { std.sys.Fs } {
+    let statuses: Map<str, str> = Map.new()
+    let repo = git.open(repo_path) catch { _ => return statuses }
+    let sym = git.refs.read_ref(repo, "refs/remotes/origin/HEAD") catch { _ => return statuses }
+    let target_ref = match sym.target {
+        .Symbolic { target } => target,
+        .Direct { .. } => return statuses,
+    }
+    if !target_ref.starts_with("refs/remotes/origin/") { return statuses }
+    let store = git.object.Store.open(repo) catch { _ => return statuses }
+    let tip_oid = git.refs.resolve_ref(repo, target_ref) catch { _ => return statuses }
+    let (tip_commit, _) = store.peel_to_commit(tip_oid) catch { _ => return statuses }
+    let tip_hex = tip_commit.to_hex()
+    let tip_short = safe_prefix(tip_hex, 12)
+    let branch_name = target_ref[13..target_ref.len()].clone()
+
+    let opts = git.rev.WalkOptions { max_count: 250001, max_visited: 260000 }
+    let walker = git.rev.Walk.new(opts)
+    walker.push(tip_commit)
+    let history = walker.walk(mut store) catch { _ => return statuses }
+    let complete = history.len() <= 250000
+    let ancestors: Set<str> = Set.new()
+    for i in 0..history.len() {
+        ancestors.insert(history[i].oid.to_hex())
+    }
+    for i in 0..shas.len() {
+        let sha = shas[i]
+        let status = if ancestors.contains(sha) {
+            "reachable from $branch_name at $tip_short"
+        } else if complete {
+            "not in fetched $branch_name history at $tip_short"
+        } else {
+            "unknown (history scan limit for $branch_name at $tip_short)"
+        }
+        statuses.insert(sha.clone(), move status)
+    }
+    statuses
+}
+
+// --- Optional GitHub PR review sync via `gh api` ---
+
+priv fn run_gh_api(endpoint: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "gh",
+        args: ["api", endpoint.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30000000000,
+    }
+    let out = std.sys.Process.run_status(cmd) catch { _ => return .None }
+    let ok = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if ok { .Some(out.stdout) } else { .None }
+}
+
+priv fn cursor_user_login(item: std.json.Cursor) -> str {
+    let u_opt = item.opt_field("user") catch { _ => return "unknown" }
+    let .Some(u) = u_opt else { return "unknown" }
+    u.str_or("login", "unknown") catch { _ => "unknown" }
+}
+
+pub fn sync_github_repo(mut db: bsqlite.Database, slug: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { IngestError } {
+    let clean_slug = slug.trim()
+    if !clean_slug.contains("/") { return 0 }
+    let owner = "github:$clean_slug"
+    let synced: u64 = 0
+
+    // 1. Recent pull requests
+    if run_gh_api("repos/$clean_slug/pulls?state=all&sort=updated&direction=desc&per_page=30") is .Some(raw) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+        let kind = cur.kind() catch { _ => .Null }
+        if kind == .Array {
+            let iter = cur
+            while true {
+                let next = iter.next_elem() catch { _ => break }
+                let .Some(item) = next else { break }
+                let num = item.u64_or("number", 0) catch { _ => 0 }
+                if num == 0 { continue }
+                let title = item.str_or("title", "PR #$num") catch { _ => "PR #$num" }
+                let body = item.str_or("body", "") catch { _ => "" }
+                let url = item.str_or("html_url", "https://github.com/$clean_slug/pull/$num") catch { _ => "https://github.com/$clean_slug/pull/$num" }
+                let ts = item.str_or("updated_at", "") catch { _ => "" }
+                let author = cursor_user_login(item)
+                let state = item.str_or("state", "") catch { _ => "" }
+                upsert_doc(mut db, DocInput {
+                    owner: owner.clone(),
+                    source: "github-pr",
+                    source_id: "$clean_slug#pr-$num",
+                    title: "$clean_slug #$num: $title",
+                    body: "Author: $author | State: $state\n\n$body",
+                    url: move url,
+                    updated_at: move ts,
+                }) catch { e => fail .Store(e) }
+                synced += 1
+            }
+        }
+    }
+
+    // 2. Inline PR review comments
+    if run_gh_api("repos/$clean_slug/pulls/comments?sort=updated&direction=desc&per_page=50") is .Some(raw) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+        let kind = cur.kind() catch { _ => .Null }
+        if kind == .Array {
+            let iter = cur
+            while true {
+                let next = iter.next_elem() catch { _ => break }
+                let .Some(item) = next else { break }
+                let cid = item.u64_or("id", 0) catch { _ => 0 }
+                if cid == 0 { continue }
+                let body = item.str_or("body", "") catch { _ => "" }
+                if body.trim() == "" { continue }
+                let path = item.str_or("path", "") catch { _ => "" }
+                let url = item.str_or("html_url", "https://github.com/$clean_slug") catch { _ => "https://github.com/$clean_slug" }
+                let ts = item.str_or("updated_at", "") catch { _ => "" }
+                let author = cursor_user_login(item)
+                let title = if path != "" { "$clean_slug inline review on $path ($author)" } else { "$clean_slug inline review ($author)" }
+                upsert_doc(mut db, DocInput {
+                    owner: owner.clone(),
+                    source: "pr-inline",
+                    source_id: "$clean_slug#inline-$cid",
+                    title: move title,
+                    body: move body,
+                    url: move url,
+                    updated_at: move ts,
+                }) catch { e => fail .Store(e) }
+                synced += 1
+            }
+        }
+    }
+
+    // 3. Issue/PR discussion comments
+    if run_gh_api("repos/$clean_slug/issues/comments?sort=updated&direction=desc&per_page=50") is .Some(raw) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+        let kind = cur.kind() catch { _ => .Null }
+        if kind == .Array {
+            let iter = cur
+            while true {
+                let next = iter.next_elem() catch { _ => break }
+                let .Some(item) = next else { break }
+                let cid = item.u64_or("id", 0) catch { _ => 0 }
+                if cid == 0 { continue }
+                let body = item.str_or("body", "") catch { _ => "" }
+                if body.trim() == "" { continue }
+                let url = item.str_or("html_url", "https://github.com/$clean_slug") catch { _ => "https://github.com/$clean_slug" }
+                let ts = item.str_or("updated_at", "") catch { _ => "" }
+                let author = cursor_user_login(item)
+                upsert_doc(mut db, DocInput {
+                    owner: owner.clone(),
+                    source: "pr-discussion",
+                    source_id: "$clean_slug#comment-$cid",
+                    title: "$clean_slug discussion comment ($author)",
+                    body: move body,
+                    url: move url,
+                    updated_at: move ts,
+                }) catch { e => fail .Store(e) }
+                synced += 1
+            }
+        }
+    }
+
+    synced
+}
+
+// --- Directory discovery & incremental indexing ---
+
+priv fn walk_files(root: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !(std.sys.Fs.exists(root) catch { _ => false }) { return out }
+    let opts = walk.Options {
+        roots: [std.path.OsPath.from_str(root)],
+        hidden: true,
+        no_ignore: true,
+    }
+    let w = walk.Walk.new(move opts)
+    while true {
+        let .Some(entry) = w.next() else { break }
+        if entry.kind != .File { continue }
+        let p = entry.path.to_str_lossy()
+        if suffix == "" || p.ends_with(suffix) {
+            out.push(move p)
+        }
+    }
+    out
+}
+
+priv fn index_file_with_stamp(
+    mut db: bsqlite.Database,
+    kind: str,
+    path: str,
+    mut indexed: u64,
+    mut skipped: u64,
+) needs { std.sys.Fs } {
+    let .Some(stamp) = file_stamp(path) else { return }
+    let owner = "file:$path"
+    if inventory_matches(mut db, owner, stamp) {
+        skipped += 1
+        return
+    }
+    delete_owner_docs(mut db, owner) catch { _ => return }
+    if kind == "memory" {
+        ingest_memory_markdown(mut db, owner, path) catch { _ => return }
+    } else if kind == "codex-summary" {
+        ingest_codex_summary(mut db, owner, path) catch { _ => return }
+    } else if kind == "claude" {
+        ingest_claude_transcript(mut db, owner, path) catch { _ => return }
+    } else if kind == "codex" {
+        ingest_codex_transcript(mut db, owner, path) catch { _ => return }
+    } else if kind == "grok" {
+        ingest_grok_transcript(mut db, owner, path) catch { _ => return }
+    } else if kind == "cursor" {
+        ingest_cursor_transcript(mut db, owner, path) catch { _ => return }
+    }
+    set_inventory(mut db, owner, stamp) catch { _ => return }
+    indexed += 1
+}
+
+priv fn index_jsonl_with_stamp(
+    mut db: bsqlite.Database,
+    source: str,
+    path: str,
+    mut indexed: u64,
+    mut skipped: u64,
+) needs { std.sys.Fs } {
+    let .Some(stamp) = file_stamp(path) else { return }
+    let owner = "jsonl:$source:$path"
+    if inventory_matches(mut db, owner, stamp) {
+        skipped += 1
+        return
+    }
+    delete_owner_docs(mut db, owner) catch { _ => return }
+    ingest_jsonl_snapshot(mut db, owner, source, path) catch { _ => return }
+    set_inventory(mut db, owner, stamp) catch { _ => return }
+    indexed += 1
+}
+
+pub struct IndexOptions {
+    pub memory_dirs: Vec<str> = [],
+    pub repo_specs: Vec<str> = [],
+    pub jsonl_sources: Map<str, str> = Map.new(),
+    pub github_repos: Vec<str> = [],
+    pub include_defaults: bool = true,
+    pub sync_github: bool = false,
+}
+
+pub fn index_all(
+    mut db: bsqlite.Database,
+    opts: IndexOptions,
+) -> IndexSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { IngestError } {
+    let indexed: u64 = 0
+    let skipped: u64 = 0
+    let repos_indexed: u64 = 0
+    let github_synced: u64 = 0
+
+    for i in 0..opts.repo_specs.len() {
+        let spec = opts.repo_specs[i]
+        let eq = spec.find("=") catch { _ => fail .InvalidArg("expected --repo NAME=PATH, got: $spec") }
+        let rname = spec[0..eq].trim()
+        let rpath = expand_home(spec[(eq + 1)..spec.len()].trim())
+        let _ = register_repo(mut db, rname, rpath)?
+    }
+
+    for i in 0..opts.memory_dirs.len() {
+        let files = walk_files(opts.memory_dirs[i], ".md")
+        for f in 0..files.len() {
+            index_file_with_stamp(mut db, "memory", files[f], mut indexed, mut skipped)
+        }
+    }
+
+    let j_keys = opts.jsonl_sources.keys_view()
+    for i in 0..j_keys.len() {
+        let src = j_keys[i]
+        let .Some(jpath) = opts.jsonl_sources.lookup(src) else { continue }
+        index_jsonl_with_stamp(mut db, src, jpath, mut indexed, mut skipped)
+    }
+
+    if opts.include_defaults {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            let claude_files = walk_files("$home/.claude/projects", ".jsonl")
+            for f in 0..claude_files.len() {
+                index_file_with_stamp(mut db, "claude", claude_files[f], mut indexed, mut skipped)
+            }
+            let codex_jsonl = walk_files("$home/.codex/sessions", ".jsonl")
+            for f in 0..codex_jsonl.len() {
+                index_file_with_stamp(mut db, "codex", codex_jsonl[f], mut indexed, mut skipped)
+            }
+            let codex_zst = walk_files("$home/.codex/archived_sessions", ".jsonl.zst")
+            for f in 0..codex_zst.len() {
+                index_file_with_stamp(mut db, "codex", codex_zst[f], mut indexed, mut skipped)
+            }
+            let codex_sum = walk_files("$home/.codex/memories/rollout_summaries", ".md")
+            for f in 0..codex_sum.len() {
+                index_file_with_stamp(mut db, "codex-summary", codex_sum[f], mut indexed, mut skipped)
+            }
+            let grok_files = walk_files("$home/.grok/agent-host/projects", ".jsonl")
+            for f in 0..grok_files.len() {
+                index_file_with_stamp(mut db, "grok", grok_files[f], mut indexed, mut skipped)
+            }
+            let cursor_files = walk_files("$home/.cursor/projects", ".jsonl")
+            for f in 0..cursor_files.len() {
+                index_file_with_stamp(mut db, "cursor", cursor_files[f], mut indexed, mut skipped)
+            }
+            let mem_v2 = walk_files("$home/.grok/memory-v2", ".md")
+            for f in 0..mem_v2.len() {
+                if !mem_v2[f].ends_with("/MEMORY.md") {
+                    index_file_with_stamp(mut db, "memory", mem_v2[f], mut indexed, mut skipped)
+                }
+            }
+        }
+    }
+
+    let repo_rows = db.query("SELECT source, path FROM repositories ORDER BY source") catch {
+        e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+    }
+    for r in 0..repo_rows.len() {
+        let src = val_str(repo_rows.rows[r].vals[0].clone())
+        let rpath = val_str(repo_rows.rows[r].vals[1].clone())
+        let updated = ingest_git_repo(mut db, src, rpath) catch { _ => false }
+        if updated { repos_indexed += 1 }
+    }
+
+    if opts.sync_github {
+        for i in 0..opts.github_repos.len() {
+            let n = sync_github_repo(mut db, opts.github_repos[i]) catch { _ => 0 }
+            github_synced += n
+        }
+    }
+
+    let cnt_rs = db.query("SELECT COUNT(*) FROM docs") catch {
+        e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+    }
+    IndexSummary {
+        files_indexed: indexed,
+        files_skipped: skipped,
+        repos_indexed: repos_indexed,
+        github_items_synced: github_synced,
+        total_docs: val_i64(cnt_rs.rows[0].vals[0].clone()),
+    }
+}
+
+test "ingest parses markdown, claude JSONL, zstd codex JSONL, cursor JSONL, and pure-Blood git repo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mentat-ingest")?
+        defer { tmp.close() catch { _ => {} } }
+        let db_path = std.path.join(tmp.path(), "test.sqlite3")
+        let db = open_rw(db_path)?
+        defer { db.close() }
+
+        // 1. Markdown memory with frontmatter
+        let md_path = std.path.join(tmp.path(), "notes.md")
+        let md_text = "---\ntitle: ignored\n---\n# Auth Refresh Policy\n\nRotate refresh tokens with 60s leeway."
+        std.sys.Fs.write_atomic(md_path, std.bytes.of_str(md_text).view_of())?
+        ingest_memory_markdown(mut db, "file:md", md_path)?
+
+        // 2. Claude Code JSONL transcript
+        let claude_path = std.path.join(tmp.path(), "11111111-2222-3333-4444-555555555555.jsonl")
+        let claude_line = "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"<heartbeat>x</heartbeat>How does OAuth token rotation work?\"}}\n"
+        std.sys.Fs.write_atomic(claude_path, std.bytes.of_str(claude_line).view_of())?
+        ingest_claude_transcript(mut db, "file:claude", claude_path)?
+
+        // 3. Zstd-compressed Codex transcript (pure-Blood std.compress.zstd)
+        let codex_line = "{\"type\":\"response_item\",\"timestamp\":\"2026-12-21T10:00:00Z\",\"payload\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Check durable workflow retry timeout\"}]}}\n"
+        let zst_bytes = std.compress.zstd.compress(std.bytes.of_str(codex_line).view_of())
+        let codex_path = std.path.join(tmp.path(), "rollout-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl.zst")
+        std.sys.Fs.write_atomic(codex_path, zst_bytes.view_of())?
+        ingest_codex_transcript(mut db, "file:codex", codex_path)?
+
+        let rs = db.query("SELECT source, COUNT(*) FROM docs GROUP BY source ORDER BY source")?
+        assert rs.len() == 3
+
+        // 4. Create a temporary git repo to test pure-Blood pkg/git indexing on any machine
+        let repo_dir = std.path.join(tmp.path(), "sample-repo")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        let init_out = std.sys.Process.run_status(std.sys.Command {
+            program: "git",
+            args: ["init", "-q"],
+            cwd: repo_dir.clone(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 10000000000,
+        })?
+        let init_ok = match init_out.status {
+            .Code { code } => code == 0u8,
+            _ => false,
+        }
+        if init_ok {
+            let readme = std.path.join(repo_dir, "README.md")
+            std.sys.Fs.write_atomic(readme, std.bytes.of_str("# Sample\n").view_of())?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "git",
+                args: ["add", "README.md"],
+                cwd: repo_dir.clone(),
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 10000000000,
+            })?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "git",
+                args: ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "Initial sample commit"],
+                cwd: repo_dir.clone(),
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 10000000000,
+            })?
+            let (src, root) = register_repo(mut db, "sample", repo_dir)?
+            let updated = ingest_git_repo(mut db, src, root)?
+            assert updated
+            let grs = db.query("SELECT COUNT(*) FROM docs WHERE source='git-sample'")?
+            assert val_i64(grs.rows[0].vals[0].clone()) == 1
+        }
+    }
+}

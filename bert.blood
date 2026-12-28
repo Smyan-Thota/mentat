@@ -1,0 +1,514 @@
+namespace mentat
+
+pub const BERT_DIM: u64 = 768
+pub const BERT_FFN: u64 = 3072
+pub const BERT_HEADS: u64 = 12
+pub const BERT_HEAD_DIM: u64 = 64
+pub const BERT_LAYERS: u64 = 12
+pub const BERT_MAX_POS: u64 = 512
+pub const BERT_MAX_SEQ: u64 = 256
+pub const CLS_ID: u32 = 101
+pub const SEP_ID: u32 = 102
+pub const UNK_ID: u32 = 100
+
+pub const DEFAULT_MODEL_FILENAME: str = "bge-base-en-v1.5-f16.gguf"
+pub const DEFAULT_MODEL_URL: str = "https://huggingface.co/CompendiumLabs/bge-base-en-v1.5-gguf/resolve/main/bge-base-en-v1.5-f16.gguf"
+pub const DEFAULT_MODEL_SHA256: str = "88360fdf8521af0ac08d43818bd272da679ab97c685d9b273c48efd01a4187c2"
+
+@derive(Show)
+pub enum BertError {
+    InvalidGguf(str),
+    MissingTensor(str),
+    UnsupportedTensorType(u32),
+    MissingVocab,
+    BlasFailed(str),
+    DownloadFailed(str),
+    ChecksumMismatch(str),
+}
+
+pub struct BertLayer {
+    pub q_w: Vec<f32>,
+    pub q_b: Vec<f32>,
+    pub k_w: Vec<f32>,
+    pub k_b: Vec<f32>,
+    pub v_w: Vec<f32>,
+    pub v_b: Vec<f32>,
+    pub out_w: Vec<f32>,
+    pub out_b: Vec<f32>,
+    pub attn_norm_w: Vec<f32>,
+    pub attn_norm_b: Vec<f32>,
+    pub ffn_up_w: Vec<f32>,
+    pub ffn_up_b: Vec<f32>,
+    pub ffn_down_w: Vec<f32>,
+    pub ffn_down_b: Vec<f32>,
+    pub layer_norm_w: Vec<f32>,
+    pub layer_norm_b: Vec<f32>,
+}
+
+pub struct BertModel {
+    pub vocab: Map<str, u32>,
+    pub token_embd_f16: Vec<u16>,
+    pub pos_embd: Vec<f32>,
+    pub token_type_0: Vec<f32>,
+    pub embd_norm_w: Vec<f32>,
+    pub embd_norm_b: Vec<f32>,
+    pub layers: Vec<BertLayer>,
+    pub eps: f32,
+}
+
+priv fn read_u16_le(buf: [u8], off: u64) -> u16 {
+    let b0 = buf[off].to_u16()
+    let b1 = buf[off + 1].to_u16()
+    b0 | (b1 << 8)
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    let b0 = buf[off].to_u32()
+    let b1 = buf[off + 1].to_u32()
+    let b2 = buf[off + 2].to_u32()
+    let b3 = buf[off + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn decode_tensor_f32(buf: [u8], info: gguf.Info, name: str) -> Vec<f32> fails { BertError } {
+    let .Some(t) = gguf.find_tensor(buf, info, name) else { fail .MissingTensor(name.clone()) }
+    let .Some(sp) = gguf.tensor_data_span(info, t) else { fail .InvalidGguf("bad tensor span for $name") }
+    let .Some(raw) = sp.slice(buf) else { fail .InvalidGguf("tensor out of bounds: $name") }
+    if t.elem_type == 0 {
+        let count = raw.len() / 4
+        let out: Vec<f32> = Vec.with_capacity(count)
+        for i in 0..count {
+            out.push(std.f32.from_bits(read_u32_le(raw, i * 4)))
+        }
+        return out
+    }
+    if t.elem_type == 1 {
+        let count = raw.len() / 2
+        let out: Vec<f32> = Vec.with_capacity(count)
+        for i in 0..count {
+            out.push(std.f16.from_bits(read_u16_le(raw, i * 2)).to_f32())
+        }
+        return out
+    }
+    fail .UnsupportedTensorType(t.elem_type)
+}
+
+priv fn decode_tensor_u16(buf: [u8], info: gguf.Info, name: str) -> Vec<u16> fails { BertError } {
+    let .Some(t) = gguf.find_tensor(buf, info, name) else { fail .MissingTensor(name.clone()) }
+    if t.elem_type != 1 { fail .UnsupportedTensorType(t.elem_type) }
+    let .Some(sp) = gguf.tensor_data_span(info, t) else { fail .InvalidGguf("bad tensor span for $name") }
+    let .Some(raw) = sp.slice(buf) else { fail .InvalidGguf("tensor out of bounds: $name") }
+    let count = raw.len() / 2
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(read_u16_le(raw, i * 2))
+    }
+    out
+}
+
+priv fn load_vocab(buf: [u8]) -> Map<str, u32> fails { BertError } {
+    let .Some(arr) = gguf.get_array_info(buf, "tokenizer.ggml.tokens") else { fail .MissingVocab }
+    let vocab: Map<str, u32> = Map.new()
+    let pos: u64 = arr.data_offset
+    for i in 0..arr.count {
+        let .Some(sr) = gguf.read_str_span(buf, pos, 256) else { fail .InvalidGguf("truncated vocab") }
+        let .Some(tok) = sr.span.to_str(buf) else { fail .InvalidGguf("invalid utf8 vocab token") }
+        vocab.insert(move tok, i.to_u32())
+        pos = sr.next
+    }
+    vocab
+}
+
+pub fn BertModel.load_from_bytes(buf: [u8]) -> BertModel fails { BertError } {
+    let info = gguf.inspect(buf, buf.len())
+    if !info.is_ok() { fail .InvalidGguf("gguf inspect failed") }
+    let vocab = load_vocab(buf)?
+    let eps = gguf.get_f32(buf, "bert.attention.layer_norm_epsilon") ?? 1.0e-12
+
+    let token_embd_f16 = decode_tensor_u16(buf, info, "token_embd.weight")?
+    let pos_embd = decode_tensor_f32(buf, info, "position_embd.weight")?
+    let token_types = decode_tensor_f32(buf, info, "token_types.weight")?
+    let token_type_0: Vec<f32> = Vec.with_capacity(BERT_DIM)
+    for d in 0..BERT_DIM {
+        token_type_0.push(token_types[d])
+    }
+    let embd_norm_w = decode_tensor_f32(buf, info, "token_embd_norm.weight")?
+    let embd_norm_b = decode_tensor_f32(buf, info, "token_embd_norm.bias")?
+
+    let layers: Vec<BertLayer> = Vec.with_capacity(BERT_LAYERS)
+    for l in 0..BERT_LAYERS {
+        let p = "blk.$l"
+        layers.push(BertLayer {
+            q_w: decode_tensor_f32(buf, info, "$p.attn_q.weight")?,
+            q_b: decode_tensor_f32(buf, info, "$p.attn_q.bias")?,
+            k_w: decode_tensor_f32(buf, info, "$p.attn_k.weight")?,
+            k_b: decode_tensor_f32(buf, info, "$p.attn_k.bias")?,
+            v_w: decode_tensor_f32(buf, info, "$p.attn_v.weight")?,
+            v_b: decode_tensor_f32(buf, info, "$p.attn_v.bias")?,
+            out_w: decode_tensor_f32(buf, info, "$p.attn_output.weight")?,
+            out_b: decode_tensor_f32(buf, info, "$p.attn_output.bias")?,
+            attn_norm_w: decode_tensor_f32(buf, info, "$p.attn_output_norm.weight")?,
+            attn_norm_b: decode_tensor_f32(buf, info, "$p.attn_output_norm.bias")?,
+            ffn_up_w: decode_tensor_f32(buf, info, "$p.ffn_up.weight")?,
+            ffn_up_b: decode_tensor_f32(buf, info, "$p.ffn_up.bias")?,
+            ffn_down_w: decode_tensor_f32(buf, info, "$p.ffn_down.weight")?,
+            ffn_down_b: decode_tensor_f32(buf, info, "$p.ffn_down.bias")?,
+            layer_norm_w: decode_tensor_f32(buf, info, "$p.layer_output_norm.weight")?,
+            layer_norm_b: decode_tensor_f32(buf, info, "$p.layer_output_norm.bias")?,
+        })
+    }
+
+    BertModel {
+        vocab: move vocab,
+        token_embd_f16: move token_embd_f16,
+        pos_embd: move pos_embd,
+        token_type_0: move token_type_0,
+        embd_norm_w: move embd_norm_w,
+        embd_norm_b: move embd_norm_b,
+        layers: move layers,
+        eps: eps,
+    }
+}
+
+pub fn BertModel.load(path: str) -> BertModel needs { std.sys.Fs } fails { BertError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { e => fail .InvalidGguf("failed to mmap $path: $e") }
+    defer { map.close() catch { _ => {} } }
+    BertModel.load_from_bytes(map.view_of())?
+}
+
+/// Compute lowercase hex SHA-256 of a file using zero-copy mmap.
+pub fn file_sha256_hex(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer { map.close() catch { _ => {} } }
+    let h = std.crypto.Sha256.new()
+    h.update(map.view_of())
+    let digest = h.finish()
+    hex_encode(digest)
+}
+
+/// Download the default bge-base-en-v1.5 f16 GGUF model, verify SHA-256, and install atomically.
+pub fn download_default_model(
+    dest_path: str,
+    force: bool = false,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BertError } {
+    if !force && (std.sys.Fs.exists(dest_path) catch { _ => false }) {
+        let existing_hash = file_sha256_hex(dest_path) catch { e => fail .DownloadFailed("failed to hash existing model: $e") }
+        if existing_hash == DEFAULT_MODEL_SHA256 {
+            return dest_path.clone()
+        }
+    }
+
+    let parent = std.path.parent(dest_path) catch { _ => "." }
+    if parent != "" && parent != "." {
+        std.sys.Fs.make_dir_all(parent) catch { e => fail .DownloadFailed("failed to create model dir: $e") }
+    }
+
+    let tmp_path = "$dest_path.part"
+    std.sys.Fs.remove(tmp_path) catch { _ => {} }
+
+    std.sys.Stdio.eprintln("Downloading $DEFAULT_MODEL_FILENAME (~209 MB) from HuggingFace...")
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: ["-fL", "--retry", "3", "--retry-delay", "2", "-o", tmp_path.clone(), DEFAULT_MODEL_URL.clone()],
+        cwd: "",
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail .DownloadFailed("failed to spawn curl: $e") }
+    let ok = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok {
+        std.sys.Fs.remove(tmp_path) catch { _ => {} }
+        fail .DownloadFailed("curl failed while downloading $DEFAULT_MODEL_URL")
+    }
+
+    std.sys.Stdio.eprintln("Verifying SHA-256 checksum...")
+    let actual = file_sha256_hex(tmp_path) catch { e => fail .DownloadFailed("failed to hash download: $e") }
+    if actual != DEFAULT_MODEL_SHA256 {
+        std.sys.Fs.remove(tmp_path) catch { _ => {} }
+        fail .ChecksumMismatch("expected $DEFAULT_MODEL_SHA256, got $actual")
+    }
+
+    std.sys.Fs.rename(tmp_path, dest_path) catch { e => fail .DownloadFailed("failed to move model into place: $e") }
+    dest_path.clone()
+}
+
+priv fn is_ascii_punct(b: u8) -> bool {
+    (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn lower_ascii_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn basic_split(text: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let n = text.len()
+    for i in 0..n {
+        let b = text.byte(i)
+        if is_ws(b) {
+            if !cur.is_empty() {
+                let s = cur.to_str() catch { _ => "" }
+                if s != "" { tokens.push(move s) }
+                cur.clear()
+            }
+        } else if is_ascii_punct(b) {
+            if !cur.is_empty() {
+                let s = cur.to_str() catch { _ => "" }
+                if s != "" { tokens.push(move s) }
+                cur.clear()
+            }
+            let p = std.bytes.Bytes.with_capacity(1)
+            p.push_byte(b)
+            let ps = p.to_str() catch { _ => "" }
+            if ps != "" { tokens.push(move ps) }
+        } else {
+            cur.push_byte(lower_ascii_byte(b))
+        }
+    }
+    if !cur.is_empty() {
+        let s = cur.to_str() catch { _ => "" }
+        if s != "" { tokens.push(move s) }
+    }
+    tokens
+}
+
+pub fn BertModel.tokenize(model: BertModel, text: str, max_len: u64 = BERT_MAX_SEQ) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.with_capacity(max_len)
+    ids.push(CLS_ID)
+    let words = basic_split(text)
+    let limit = if max_len > 2 { max_len - 1 } else { 1 }
+    for w_idx in 0..words.len() {
+        if ids.len() >= limit { break }
+        let word = words[w_idx]
+        if word.len() > 100 {
+            ids.push(UNK_ID)
+            continue
+        }
+        let sub_ids: Vec<u32> = []
+        let start: u64 = 0
+        let bad = false
+        while start < word.len() {
+            let end: u64 = word.len()
+            let found: Option<u32> = .None
+            while start < end {
+                let piece = word[start..end]
+                let candidate = if start == 0 { "▁$piece" } else { piece.clone() }
+                if model.vocab.lookup(candidate) is .Some(tid) {
+                    found = .Some(tid)
+                    break
+                }
+                end -= 1
+            }
+            if found is .Some(tid) {
+                sub_ids.push(tid)
+                start = end
+            } else {
+                bad = true
+                break
+            }
+        }
+        if bad {
+            ids.push(UNK_ID)
+        } else {
+            for s_idx in 0..sub_ids.len() {
+                if ids.len() >= limit { break }
+                ids.push(sub_ids[s_idx])
+            }
+        }
+    }
+    ids.push(SEP_ID)
+    ids
+}
+
+priv fn layer_norm_inplace(mut x: [f32], seq: u64, dim: u64, w: [f32], b: [f32], eps: f32) {
+    for t in 0..seq {
+        let base = t * dim
+        let sum: f64 = 0.0
+        for d in 0..dim {
+            sum += x[base + d].to_f64()
+        }
+        let mean = sum / dim.to_f64()
+        let var_sum: f64 = 0.0
+        for d in 0..dim {
+            let diff = x[base + d].to_f64() - mean
+            var_sum += diff * diff
+        }
+        let inv_std = 1.0 / std.f64.sqrt(var_sum / dim.to_f64() + eps.to_f64())
+        for d in 0..dim {
+            let norm = (x[base + d].to_f64() - mean) * inv_std
+            x[base + d] = (norm * w[d].to_f64() + b[d].to_f64()).to_f32()
+        }
+    }
+}
+
+priv fn add_bias_inplace(mut x: [f32], seq: u64, dim: u64, b: [f32]) {
+    for t in 0..seq {
+        let base = t * dim
+        for d in 0..dim {
+            x[base + d] = x[base + d] + b[d]
+        }
+    }
+}
+
+// Abramowitz & Stegun 7.1.26 erf approximation (max error 1.5e-7) for BERT GELU.
+priv fn gelu_exact(x: f32) -> f32 {
+    let z = x.to_f64() * 0.7071067811865475244
+    let sign: f64 = if z < 0.0 { -1.0 } else { 1.0 }
+    let az = if z < 0.0 { -z } else { z }
+    let t = 1.0 / (1.0 + 0.3275911 * az)
+    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * std.f64.exp(-(az * az))
+    (0.5 * x.to_f64() * (1.0 + sign * y)).to_f32()
+}
+
+priv fn linear_proj(
+    x: [f32],
+    w: [f32],
+    b: [f32],
+    seq: u64,
+    in_dim: u64,
+    out_dim: u64,
+    mut out: [f32],
+) needs { blas.Blas } fails { BertError } {
+    blas.Blas.sgemm(
+        .NoTrans,
+        .Trans,
+        seq,
+        out_dim,
+        in_dim,
+        1.0,
+        x,
+        in_dim,
+        w,
+        in_dim,
+        0.0,
+        mut out,
+        out_dim,
+    ) catch { _ => fail .BlasFailed("sgemm failed") }
+    add_bias_inplace(mut out, seq, out_dim, b)
+}
+
+pub fn BertModel.embed(model: BertModel, text: str) -> Vec<f32> needs { blas.Blas } fails { BertError } {
+    let ids = model.tokenize(text, BERT_MAX_SEQ)
+    let seq = ids.len()
+
+    let x: Vec<f32> = Vec.filled(seq * BERT_DIM, 0.0)
+    for t in 0..seq {
+        let tid = ids[t].to_u64()
+        let tok_off = tid * BERT_DIM
+        let pos_off = t * BERT_DIM
+        let out_off = t * BERT_DIM
+        for d in 0..BERT_DIM {
+            let te = std.f16.from_bits(model.token_embd_f16[tok_off + d]).to_f32()
+            x[out_off + d] = te + model.pos_embd[pos_off + d] + model.token_type_0[d]
+        }
+    }
+    layer_norm_inplace(mut x, seq, BERT_DIM, model.embd_norm_w.view_of(), model.embd_norm_b.view_of(), model.eps)
+
+    let q: Vec<f32> = Vec.filled(seq * BERT_DIM, 0.0)
+    let k: Vec<f32> = Vec.filled(seq * BERT_DIM, 0.0)
+    let v: Vec<f32> = Vec.filled(seq * BERT_DIM, 0.0)
+    let ctx: Vec<f32> = Vec.filled(seq * BERT_DIM, 0.0)
+    let attn_out: Vec<f32> = Vec.filled(seq * BERT_DIM, 0.0)
+    let ffn_mid: Vec<f32> = Vec.filled(seq * BERT_FFN, 0.0)
+    let ffn_out: Vec<f32> = Vec.filled(seq * BERT_DIM, 0.0)
+    let scores: Vec<f32> = Vec.filled(seq, 0.0)
+    let inv_scale: f32 = 0.125
+
+    for l in 0..BERT_LAYERS {
+        let layer = model.layers[l]
+        linear_proj(x.view_of(), layer.q_w.view_of(), layer.q_b.view_of(), seq, BERT_DIM, BERT_DIM, mut q)?
+        linear_proj(x.view_of(), layer.k_w.view_of(), layer.k_b.view_of(), seq, BERT_DIM, BERT_DIM, mut k)?
+        linear_proj(x.view_of(), layer.v_w.view_of(), layer.v_b.view_of(), seq, BERT_DIM, BERT_DIM, mut v)?
+
+        for h in 0..BERT_HEADS {
+            let h_off = h * BERT_HEAD_DIM
+            for i in 0..seq {
+                let qi_base = i * BERT_DIM + h_off
+                let max_s: f32 = -1.0e30
+                for j in 0..seq {
+                    let kj_base = j * BERT_DIM + h_off
+                    let dot: f32 = 0.0
+                    for d in 0..BERT_HEAD_DIM {
+                        dot += q[qi_base + d] * k[kj_base + d]
+                    }
+                    let s = dot * inv_scale
+                    scores[j] = s
+                    if s > max_s { max_s = s }
+                }
+                let exp_sum: f32 = 0.0
+                for j in 0..seq {
+                    let e = std.f32.exp(scores[j] - max_s)
+                    scores[j] = e
+                    exp_sum += e
+                }
+                let inv_sum: f32 = 1.0 / exp_sum
+                let ci_base = i * BERT_DIM + h_off
+                for d in 0..BERT_HEAD_DIM {
+                    let acc: f32 = 0.0
+                    for j in 0..seq {
+                        acc += (scores[j] * inv_sum) * v[j * BERT_DIM + h_off + d]
+                    }
+                    ctx[ci_base + d] = acc
+                }
+            }
+        }
+
+        linear_proj(ctx.view_of(), layer.out_w.view_of(), layer.out_b.view_of(), seq, BERT_DIM, BERT_DIM, mut attn_out)?
+        for idx in 0..(seq * BERT_DIM) {
+            x[idx] = x[idx] + attn_out[idx]
+        }
+        layer_norm_inplace(mut x, seq, BERT_DIM, layer.attn_norm_w.view_of(), layer.attn_norm_b.view_of(), model.eps)
+
+        linear_proj(x.view_of(), layer.ffn_up_w.view_of(), layer.ffn_up_b.view_of(), seq, BERT_DIM, BERT_FFN, mut ffn_mid)?
+        for idx in 0..(seq * BERT_FFN) {
+            ffn_mid[idx] = gelu_exact(ffn_mid[idx])
+        }
+        linear_proj(ffn_mid.view_of(), layer.ffn_down_w.view_of(), layer.ffn_down_b.view_of(), seq, BERT_FFN, BERT_DIM, mut ffn_out)?
+        for idx in 0..(seq * BERT_DIM) {
+            x[idx] = x[idx] + ffn_out[idx]
+        }
+        layer_norm_inplace(mut x, seq, BERT_DIM, layer.layer_norm_w.view_of(), layer.layer_norm_b.view_of(), model.eps)
+    }
+
+    // CLS pooling (token 0) + L2 normalization
+    let cls: Vec<f32> = Vec.with_capacity(BERT_DIM)
+    let norm_sq: f64 = 0.0
+    for d in 0..BERT_DIM {
+        let val = x[d]
+        norm_sq += val.to_f64() * val.to_f64()
+        cls.push(val)
+    }
+    let inv_norm = (1.0 / std.f64.sqrt(if norm_sq > 1.0e-18 { norm_sq } else { 1.0e-18 })).to_f32()
+    for d in 0..BERT_DIM {
+        cls[d] = cls[d] * inv_norm
+    }
+    cls
+}
+
+test "pure Blood BERT GGUF embeds and separates semantic topics" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = "$home/.cache/mentat/models/$DEFAULT_MODEL_FILENAME"
+        if !std.sys.Fs.exists(path)? { return }
+        provide { blas.cblas.Live } {
+            let model = BertModel.load(path)?
+            let q = model.embed("Represent this sentence for searching relevant passages: mobile oauth token renewal failure")?
+            let d_rel = model.embed("Rotating OAuth2 refresh tokens expired early on iOS clients due to clock skew.")?
+            let d_off = model.embed("Bake crusty sourdough bread in a preheated Dutch oven at 500 degrees.")?
+            assert q.len() == 768
+            let sim_rel = blas.Blas.sdot(768, q.view_of(), 1, d_rel.view_of(), 1)?
+            let sim_off = blas.Blas.sdot(768, q.view_of(), 1, d_off.view_of(), 1)?
+            assert sim_rel > 0.60
+            assert sim_rel > sim_off + 0.20
+        }
+    }
+}

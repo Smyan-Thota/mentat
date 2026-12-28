@@ -1,0 +1,210 @@
+namespace mentat
+
+priv fn compile_re(pattern: str) -> Option<regex.Matcher> {
+    let opts = regex.CompileOptions {}
+    let m = regex.Matcher.compile(pattern, opts) catch { _ => return .None }
+    .Some(m)
+}
+
+priv fn replace_all_re(text: str, pattern: str, replacement: str) -> str {
+    let .Some(m) = compile_re(pattern) else { return text.clone() }
+    let hay = std.bytes.of_str(text)
+    let n = hay.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0
+    while pos < n {
+        let .Some(sp) = m.find_bytes_at(hay.view_of(), pos) else {
+            out.push_bytes(hay.view_of()[pos..n])
+            break
+        }
+        if sp.lo > pos {
+            out.push_bytes(hay.view_of()[pos..sp.lo])
+        }
+        out.push_str(replacement)
+        if sp.hi > pos {
+            pos = sp.hi
+        } else {
+            if pos < n {
+                out.push_byte(hay[pos])
+                pos += 1
+            } else {
+                break
+            }
+        }
+    }
+    out.to_str() catch { _ => text.clone() }
+}
+
+priv fn replace_assignments(text: str) -> str {
+    let pat = r"(?im)(\b(?:[A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?token|secret[_-]?key|password)|authorization)['\x22]?\s*[:=]\s*)['\x22]?(?:Bearer\s+|Basic\s+)?[^\s,'\x22;\}]{8,}"
+    let .Some(m) = compile_re(pat) else { return text.clone() }
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0
+    while pos < n {
+        let .Some(caps) = m.captures_at(text, pos) else {
+            out.push_str(text[pos..n])
+            break
+        }
+        let .Some(full) = caps.get(0) else {
+            out.push_str(text[pos..n])
+            break
+        }
+        if full.lo > pos {
+            out.push_str(text[pos..full.lo])
+        }
+        if caps.get(1) is .Some(g1) {
+            out.push_str(text[g1.lo..g1.hi])
+        }
+        out.push_str("[redacted]")
+        if full.hi > pos {
+            pos = full.hi
+        } else {
+            break
+        }
+    }
+    out.to_str() catch { _ => text.clone() }
+}
+
+priv fn strip_nul(text: str) -> str {
+    let n = text.len()
+    let has_nul = for i in 0..n {
+        if text.byte(i) == 0 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_nul { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = text.byte(i)
+        if b != 0 { out.push_byte(b) }
+    }
+    out.to_str() catch { _ => text.clone() }
+}
+
+/// Scrub private keys, well-known API tokens, and credential assignments.
+pub fn redact(value: str) -> str {
+    let s1 = replace_all_re(
+        value,
+        r"(?s)-----BEGIN [^-\n]*PRIVATE KEY-----.*?(?:-----END [^-\n]*PRIVATE KEY-----|\z)",
+        "[redacted key]",
+    )
+    let s2 = replace_all_re(
+        s1,
+        r"\b(?:gh[pousr]_[A-Za-z0-9_-]{15,}|github_pat_[A-Za-z0-9_-]+|sk-(?:proj-)?[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9_-]+|AKIA[A-Z0-9]{16})\b",
+        "[redacted token]",
+    )
+    let s3 = replace_assignments(s2)
+    strip_nul(s3).trim()
+}
+
+priv fn lstrip_ws(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    s[i..n].clone()
+}
+
+priv fn is_injected_prefix(trimmed: str) -> bool {
+    trimmed.starts_with("# AGENTS.md instructions")
+        || trimmed.starts_with("<environment_context>")
+        || trimmed.starts_with("<turn_aborted>")
+        || trimmed.starts_with("<subagent_notification>")
+        || trimmed.starts_with("<system-reminder>")
+        || trimmed.starts_with("<system_notification")
+        || trimmed.starts_with("<image ")
+        || trimmed.starts_with("<user_shell_command>")
+        || trimmed.starts_with("<send_user_message_question_reply>")
+        || trimmed.starts_with("<INSTRUCTIONS>")
+        || trimmed.starts_with("<environment_details>")
+}
+
+priv fn try_strip_one_wrapper(s: str) -> Option<str> {
+    let t = lstrip_ws(s)
+    if !t.starts_with("<") { return .None }
+    let tags: Vec<str> = [
+        "in-app-browser-context",
+        "external_codex_apps_open_page",
+        "heartbeat",
+        "skill",
+        "codex_internal_context",
+        "recommended_plugins",
+        "realtime_delegation",
+        "external_browser_tabs",
+        "external_codex_apps_writing_block_edits",
+        "hc",
+    ]
+    for i in 0..tags.len() {
+        let tag = tags[i]
+        let open_prefix = "<$tag"
+        if !t.starts_with(open_prefix) { continue }
+        let after = open_prefix.len()
+        if after < t.len() {
+            let nb = t.byte(after)
+            let is_sep = nb == 62 || nb == 32 || nb == 9 || nb == 10 || nb == 13 || nb == 47
+            if !is_sep { continue }
+        }
+        let close_tag = "</$tag>"
+        let close_pos = t.find(close_tag) catch { _ => continue }
+        let rest_start = close_pos + close_tag.len()
+        return .Some(lstrip_ws(t[rest_start..t.len()]))
+    }
+    .None
+}
+
+/// Remove leading harness XML wrappers and discard injected system blocks.
+pub fn strip_harness_wrappers(part: str) -> str {
+    let cur = part.clone()
+    while true {
+        if try_strip_one_wrapper(cur) is .Some(next) {
+            cur = next
+        } else {
+            break
+        }
+    }
+    if is_injected_prefix(lstrip_ws(cur)) {
+        return ""
+    }
+    cur
+}
+
+test "redact scrubs tokens, keys, and credential assignments" {
+    let tok = "ghp_1234567890abcdefghijk"
+    let r1 = redact("using token $tok in ci")
+    assert r1 == "using token [redacted token] in ci"
+
+    let aws = "AKIAIOSFODNN7EXAMPLE"
+    let r2 = redact("aws=$aws")
+    assert r2.contains("[redacted token]")
+    assert !r2.contains("AKIA")
+
+    let key = "prefix\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\nsuffix"
+    let r3 = redact(key)
+    assert r3 == "prefix\n[redacted key]\nsuffix"
+
+    let assign = "Authorization: Bearer supersecretvalue12345 and password=mysecretpass"
+    let r4 = redact(assign)
+    assert !r4.contains("supersecretvalue12345")
+    assert !r4.contains("mysecretpass")
+    assert r4.contains("[redacted]")
+}
+
+test "strip_harness_wrappers removes wrapper tags and rejects injected prompts" {
+    let s1 = "  <heartbeat>ping</heartbeat>\n<skill name=\"x\">body</skill> real question"
+    assert strip_harness_wrappers(s1) == "real question"
+
+    let s2 = "  <system-reminder>do not index</system-reminder>"
+    assert strip_harness_wrappers(s2) == ""
+
+    let s3 = "<heartbeat>ok</heartbeat><environment_context>env</environment_context>"
+    assert strip_harness_wrappers(s3) == ""
+}

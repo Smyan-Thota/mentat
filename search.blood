@@ -1,0 +1,1311 @@
+namespace mentat
+
+@derive(Show)
+pub enum SearchError {
+    Store(StoreError),
+    Vec(VecError),
+    EmptyQuery,
+}
+
+@derive(std.Json)
+pub struct SearchResult {
+    pub source: str,
+    pub source_id: str,
+    pub title: str,
+    pub url: str,
+    pub updated_at: str,
+    pub snippet: str,
+    pub selected_by: Vec<str> = [],
+    pub git_ancestry: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct SearchResponse {
+    pub exact_found: bool,
+    pub used_vectors: bool,
+    pub results: Vec<SearchResult>,
+}
+
+@derive(std.Json)
+pub struct CheckReport {
+    pub scope: str,
+    pub match_desc: str,
+    pub terms: Vec<str>,
+    pub used_vectors: bool,
+    pub git_scope: Option<str> = .None,
+    pub results: Vec<SearchResult>,
+}
+
+@derive(std.Json)
+pub struct RetrospectiveItem {
+    pub source: str,
+    pub title: str,
+    pub url: str,
+    pub updated_at: str,
+    pub excerpt: str,
+    pub related_sessions: Vec<SearchResult>,
+}
+
+@derive(std.Json)
+pub struct RetrospectiveReport {
+    pub days: u64,
+    pub cutoff_utc: str,
+    pub review_count: u64,
+    pub items: Vec<RetrospectiveItem>,
+}
+
+priv struct Candidate {
+    pub source: str,
+    pub source_id: str,
+    pub title: str,
+    pub url: str,
+    pub updated_at: str,
+    pub text: str,
+    pub snippet: str,
+    pub vector_sim: f64,
+}
+
+priv struct OrCandidatePool {
+    pub items: Vec<Candidate>,
+    pub fts_matched_terms: Map<str, u64>,
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 128
+}
+
+pub fn query_terms(query: str) -> Vec<str> fails { SearchError } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let n = query.len()
+    for i in 0..n {
+        let b = query.byte(i)
+        if is_word_byte(b) {
+            cur.push_byte(b)
+        } else if !cur.is_empty() {
+            let w = cur.to_str() catch { _ => "" }
+            if w != "" && !seen.contains(w) {
+                seen.insert(w.clone())
+                out.push(move w)
+            }
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        let w = cur.to_str() catch { _ => "" }
+        if w != "" && !seen.contains(w) {
+            seen.insert(w.clone())
+            out.push(move w)
+        }
+    }
+    if out.is_empty() { fail .EmptyQuery }
+    out
+}
+
+priv fn is_stop_word(w: str) -> bool {
+    w == "a" || w == "an" || w == "are" || w == "as" || w == "at" || w == "be" || w == "by"
+        || w == "can" || w == "did" || w == "do" || w == "does" || w == "for" || w == "from"
+        || w == "how" || w == "i" || w == "in" || w == "is" || w == "it" || w == "me" || w == "my"
+        || w == "of" || w == "on" || w == "our" || w == "show" || w == "that" || w == "the"
+        || w == "this" || w == "to" || w == "us" || w == "was" || w == "we" || w == "what"
+        || w == "when" || w == "where" || w == "which" || w == "who" || w == "why" || w == "with"
+        || w == "would" || w == "you" || w == "your"
+}
+
+@derive(Copy)
+priv struct TermPriority {
+    pub score: u64,
+    pub orig_idx: u64,
+}
+
+priv fn term_discriminativeness(t: str) -> u64 {
+    let bonus: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if (b >= 48 && b <= 57) || b == 95 || b == 45 {
+            bonus = 6
+            break
+        }
+    }
+    t.len() * 2 + bonus
+}
+
+/// Prioritize longer/identifier-like terms first while retaining all deduplicated terms up to 20.
+priv fn prioritize_terms(terms: [str]) -> Vec<str> {
+    let ranked: Vec<TermPriority> = Vec.with_capacity(terms.len())
+    for i in 0..terms.len() {
+        ranked.push(TermPriority {
+            score: term_discriminativeness(terms[i]),
+            orig_idx: i,
+        })
+    }
+    ranked.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else if a.orig_idx < b.orig_idx {
+            .Less
+        } else {
+            .Greater
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(ranked.len())
+    for i in 0..ranked.len() {
+        out.push(terms[ranked[i].orig_idx].clone())
+    }
+    out
+}
+
+pub fn source_multiplier(source: str, updated_at: str, now_secs: i64) -> f64 {
+    let weight: f64 = 1.00
+    let half_life: f64 = 60.0
+    let has_decay = true
+
+    if source == "memory" {
+        weight = 1.40
+        has_decay = false
+    } else if source == "codex-summary" || source == "archive" || source == "github-pr" {
+        weight = 1.15
+        half_life = 180.0
+    } else if source == "pr-history" {
+        weight = 1.05
+        half_life = 120.0
+    } else if source == "pr-review" || source == "pr-discussion" || source == "pr-inline" || source == "notion" {
+        weight = 1.05
+        half_life = 90.0
+    } else if source.starts_with("git-") || source.starts_with("worktree") {
+        weight = 0.95
+        half_life = 90.0
+    }
+
+    if !has_decay { return weight }
+    let age_days: f64 = if parse_timestamp_seconds(updated_at) is .Some(ts) {
+        let diff = now_secs - ts
+        if diff > 0 { diff.to_f64() / 86400.0 } else { 0.0 }
+    } else {
+        90.0
+    }
+    let decay = 0.35 + 0.65 * std.f64.pow(0.5, age_days / half_life)
+    weight * decay
+}
+
+priv fn trigram_counts(text: str) -> Map<str, u64> {
+    let clean_inner = safe_prefix(collapse_ws(to_ascii_lower(text)), 2500)
+    let clean = " $clean_inner "
+    let counts: Map<str, u64> = Map.new()
+    if clean.len() < 3 { return counts }
+    let limit = clean.len() - 2
+    for i in 0..limit {
+        if !clean.is_char_boundary(i) || !clean.is_char_boundary(i + 3) { continue }
+        let g = clean[i..(i + 3)].clone()
+        let prev = counts.lookup(g) ?? 0
+        counts.insert(move g, prev + 1)
+    }
+    counts
+}
+
+priv fn trigram_norm(counts: Map<str, u64>) -> f64 {
+    let keys = counts.keys_view()
+    let sum: f64 = 0.0
+    for i in 0..keys.len() {
+        let v = (counts.lookup(keys[i]) ?? 0).to_f64()
+        sum += v * v
+    }
+    std.f64.sqrt(sum)
+}
+
+priv fn trigram_cosine(q_counts: Map<str, u64>, q_norm: f64, text: str) -> f64 {
+    if q_norm <= 0.0 { return 0.0 }
+    let d_counts = trigram_counts(text)
+    let q_keys = q_counts.keys_view()
+    let dot: f64 = 0.0
+    for i in 0..q_keys.len() {
+        let k = q_keys[i]
+        if d_counts.lookup(k) is .Some(dv) {
+            let qv = q_counts.lookup(k) ?? 0
+            dot += qv.to_f64() * dv.to_f64()
+        }
+    }
+    if dot <= 0.0 { return 0.0 }
+    let d_norm = trigram_norm(d_counts)
+    if d_norm <= 0.0 { 0.0 } else { dot / (q_norm * d_norm) }
+}
+
+priv fn word_bigrams(text: str) -> Set<str> {
+    let lower = to_ascii_lower(text)
+    let toks: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if is_word_byte(b) {
+            cur.push_byte(b)
+        } else if !cur.is_empty() {
+            let w = cur.to_str() catch { _ => "" }
+            if w != "" { toks.push(move w) }
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        let w = cur.to_str() catch { _ => "" }
+        if w != "" { toks.push(move w) }
+    }
+    let out: Set<str> = Set.new()
+    if toks.len() < 2 {
+        for i in 0..toks.len() {
+            out.insert(toks[i].clone())
+        }
+        return out
+    }
+    for i in 0..(toks.len() - 1) {
+        let a = toks[i]
+        let b = toks[i + 1]
+        out.insert("$a\u{001f}$b")
+    }
+    out
+}
+
+priv fn jaccard(a: Set<str>, b: Set<str>) -> f64 {
+    if a.len() == 0 || b.len() == 0 { return 0.0 }
+    let a_items = a.items_view()
+    let inter: u64 = 0
+    for i in 0..a_items.len() {
+        if b.contains(a_items[i]) { inter += 1 }
+    }
+    let union_sz = a.len() + b.len() - inter
+    if union_sz == 0 { 0.0 } else { inter.to_f64() / union_sz.to_f64() }
+}
+
+// --- Density-window snippet highlighting with exact & stem-prefix matching ---
+
+priv fn common_prefix_len(a: str, b: str) -> u64 {
+    let lim = if a.len() < b.len() { a.len() } else { b.len() }
+    let k: u64 = 0
+    while k < lim && a.byte(k) == b.byte(k) {
+        k += 1
+    }
+    k
+}
+
+priv fn token_matches_term(lower_word: str, lower_term: str) -> bool {
+    if lower_word == "" || lower_term == "" { return false }
+    if lower_word == lower_term { return true }
+    let wl = lower_word.len()
+    let tl = lower_term.len()
+    if wl < 4 || tl < 4 { return false }
+    let diff = if wl > tl { wl - tl } else { tl - wl }
+    if diff > 4 { return false }
+    let min_len = if wl < tl { wl } else { tl }
+    let needed: u64 = if min_len > 6 { min_len - 2 } else if min_len >= 5 { 4 } else { 4 }
+    let pref = common_prefix_len(lower_word, lower_term)
+    pref >= needed
+}
+
+priv fn match_term_index(lower_word: str, lower_terms: [str]) -> Option<u64> {
+    for i in 0..lower_terms.len() {
+        if lower_word == lower_terms[i] {
+            return .Some(i)
+        }
+    }
+    for i in 0..lower_terms.len() {
+        if token_matches_term(lower_word, lower_terms[i]) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct WordSpan {
+    pub start: u64,
+    pub end: u64,
+    pub term_idx: i64,
+}
+
+priv fn snap_start_boundary(s: str, pos: u64) -> u64 {
+    if pos == 0 { return 0 }
+    let p = s.floor_char_boundary(pos)
+    while p > 0 && p < s.len() && is_word_byte(s.byte(p)) && is_word_byte(s.byte(p - 1)) {
+        p -= 1
+    }
+    p
+}
+
+priv fn snap_end_boundary(s: str, pos: u64) -> u64 {
+    if pos >= s.len() { return s.len() }
+    let p = s.floor_char_boundary(pos)
+    while p > 0 && p < s.len() && is_word_byte(s.byte(p)) && is_word_byte(s.byte(p - 1)) {
+        p -= 1
+    }
+    if p == 0 { s.floor_char_boundary(pos) } else { p }
+}
+
+/// Build a high-density snippet window centered on the densest cluster of matched terms,
+/// highlighting matched tokens (including stem variants) in `[word]` brackets.
+pub fn make_snippet(text: str, terms: [str], max_chars: u64 = 380) -> str {
+    let clean = collapse_ws(text)
+    if clean == "" { return "" }
+
+    let lower_terms: Vec<str> = []
+    for i in 0..terms.len() {
+        let lt = to_ascii_lower(terms[i]).trim()
+        if lt != "" { lower_terms.push(move lt) }
+    }
+    if lower_terms.is_empty() {
+        if clean.len() <= max_chars { return clean }
+        let cap = if max_chars > 4 { max_chars - 4 } else { max_chars }
+        let cut = snap_end_boundary(clean, cap)
+        return "${safe_slice(clean, 0, cut).trim()} …"
+    }
+
+    let lower = to_ascii_lower(clean)
+    let spans: Vec<WordSpan> = []
+    let match_indices: Vec<u64> = []
+    let n = clean.len()
+    let i: u64 = 0
+    while i < n {
+        if is_word_byte(clean.byte(i)) {
+            let s = i
+            while i < n && is_word_byte(clean.byte(i)) {
+                i += 1
+            }
+            let w = lower[s..i]
+            let tidx: i64 = if match_term_index(w, lower_terms.view_of()) is .Some(ti) {
+                ti.to_i64()
+            } else {
+                -1
+            }
+            if tidx >= 0 {
+                match_indices.push(spans.len())
+            }
+            spans.push(WordSpan { start: s, end: i, term_idx: tidx })
+        } else {
+            i += 1
+        }
+    }
+
+    if match_indices.is_empty() {
+        if clean.len() <= max_chars { return clean }
+        let cap = if max_chars > 4 { max_chars - 4 } else { max_chars }
+        let cut = snap_end_boundary(clean, cap)
+        return "${safe_slice(clean, 0, cut).trim()} …"
+    }
+
+    // Budget leaves headroom for `[` `]` markers and `… ` / ` …` ellipsis markers.
+    let win_budget: u64 = if max_chars > 32 { max_chars - 24 } else { max_chars }
+    let best_start: u64 = 0
+    let best_distinct: u64 = 0
+    let best_hits: u64 = 0
+
+    for m in 0..match_indices.len() {
+        let anchor = spans[match_indices[m]]
+        let cand_start = if anchor.start > 48 { snap_start_boundary(clean, anchor.start - 48) } else { 0 }
+        let cand_end = if cand_start + win_budget < n { cand_start + win_budget } else { n }
+
+        let seen_terms: Set<i64> = Set.new()
+        let hits: u64 = 0
+        for j in m..match_indices.len() {
+            let sp = spans[match_indices[j]]
+            if sp.start >= cand_end { break }
+            if sp.end > cand_start {
+                seen_terms.insert(sp.term_idx)
+                hits += 1
+            }
+        }
+        // Also check matches slightly before `m` that fall inside `[cand_start, anchor.start]`
+        let back = m
+        while back > 0 {
+            back -= 1
+            let sp = spans[match_indices[back]]
+            if sp.end <= cand_start { break }
+            seen_terms.insert(sp.term_idx)
+            hits += 1
+        }
+
+        let dcnt = seen_terms.len()
+        if dcnt > best_distinct || (dcnt == best_distinct && hits > best_hits) {
+            best_distinct = dcnt
+            best_hits = hits
+            best_start = cand_start
+        }
+    }
+
+    let raw_end = if best_start + win_budget < n { snap_end_boundary(clean, best_start + win_budget) } else { n }
+    let win_end = if raw_end <= best_start {
+        if best_start + win_budget < n { clean.floor_char_boundary(best_start + win_budget) } else { n }
+    } else {
+        raw_end
+    }
+
+    let out = std.bytes.Bytes.with_capacity(max_chars + 16)
+    if best_start > 0 {
+        out.push_str("… ")
+    }
+    let reserve_tail: u64 = if win_end < n { 4 } else { 0 }
+    let hard_cap: u64 = if max_chars > reserve_tail { max_chars - reserve_tail } else { max_chars }
+    let truncated_early = false
+    let cursor = best_start
+    for m in 0..match_indices.len() {
+        let sp = spans[match_indices[m]]
+        if sp.end <= best_start { continue }
+        if sp.start >= win_end { break }
+        let s = if sp.start < best_start { best_start } else { sp.start }
+        let e = if sp.end > win_end { win_end } else { sp.end }
+        if s > cursor {
+            let gap = safe_slice(clean, cursor, s)
+            if out.len() + gap.len() > hard_cap {
+                let rem = if hard_cap > out.len() { hard_cap - out.len() } else { 0 }
+                out.push_str(safe_prefix(gap, rem))
+                truncated_early = true
+                cursor = win_end
+                break
+            }
+            out.push_str(gap)
+        }
+        let tok = safe_slice(clean, s, e)
+        if out.len() + tok.len() + 2 > hard_cap {
+            truncated_early = true
+            cursor = win_end
+            break
+        }
+        out.push_byte(91u8) // '['
+        out.push_str(tok)
+        out.push_byte(93u8) // ']'
+        cursor = e
+    }
+    if cursor < win_end {
+        let tail = safe_slice(clean, cursor, win_end)
+        if out.len() + tail.len() > hard_cap {
+            let rem = if hard_cap > out.len() { hard_cap - out.len() } else { 0 }
+            out.push_str(safe_prefix(tail, rem))
+            truncated_early = true
+        } else {
+            out.push_str(tail)
+        }
+    }
+    if win_end < n || truncated_early {
+        out.push_str(" …")
+    }
+    out.to_str() catch { _ => safe_prefix(safe_slice(clean, best_start, win_end), max_chars) }
+}
+
+priv fn count_text_term_matches(title: str, text: str, lower_terms: [str]) -> u64 {
+    let hay = to_ascii_lower("$title ${safe_prefix(text, 4000)}")
+    let matched_set: Set<u64> = Set.new()
+    // Fast literal substring check first
+    for t in 0..lower_terms.len() {
+        if hay.contains(lower_terms[t]) {
+            matched_set.insert(t)
+        }
+    }
+    if matched_set.len() == lower_terms.len() {
+        return matched_set.len()
+    }
+    // Word-level stem-prefix check for remaining unmatched terms
+    let n = hay.len()
+    let i: u64 = 0
+    while i < n {
+        if is_word_byte(hay.byte(i)) {
+            let s = i
+            while i < n && is_word_byte(hay.byte(i)) {
+                i += 1
+            }
+            let w = hay[s..i]
+            for t in 0..lower_terms.len() {
+                if !matched_set.contains(t) && token_matches_term(w, lower_terms[t]) {
+                    matched_set.insert(t)
+                }
+            }
+            if matched_set.len() == lower_terms.len() { break }
+        } else {
+            i += 1
+        }
+    }
+    matched_set.len()
+}
+
+priv fn fts_query_rows(
+    mut db: bsqlite.Database,
+    expression: str,
+    sources: [str],
+    terms: [str],
+    limit: u64,
+    newest: bool = false,
+) -> Vec<Candidate> needs { std.sys.Fs } fails { SearchError } {
+    let params: Vec<bsqlite.OwnedVal> = [text_val(expression)]
+    let where_clause = if sources.len() > 0 {
+        let marks: Vec<str> = []
+        for i in 0..sources.len() {
+            marks.push("?")
+            params.push(text_val(sources[i]))
+        }
+        let in_c = std.text.join(marks, ",")
+        "AND d.source IN ($in_c)"
+    } else {
+        ""
+    }
+    let order = if newest {
+        "d.updated_at DESC, rank"
+    } else {
+        "rank, d.updated_at DESC"
+    }
+    let sql = """
+        SELECT d.source, d.source_id, d.title, d.url, d.updated_at, d.text, bm25(hits, 3, 1) AS rank
+        FROM hits JOIN docs d ON d.id = hits.rowid
+        WHERE hits MATCH ? $where_clause
+        ORDER BY $order, d.source, d.source_id
+        LIMIT $limit
+    """
+    let rs = db.query_params(sql, params.view_of()) catch {
+        e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+    }
+    let out: Vec<Candidate> = Vec.with_capacity(rs.len())
+    for r in 0..rs.len() {
+        let row = rs.rows[r]
+        let src = val_str(row.vals[0].clone())
+        let sid = val_str(row.vals[1].clone())
+        let title = val_str(row.vals[2].clone())
+        let url = val_str(row.vals[3].clone())
+        let updated_at = val_str(row.vals[4].clone())
+        let text = val_str(row.vals[5].clone())
+        let snip = make_snippet(text, terms, 380)
+        out.push(Candidate {
+            source: move src,
+            source_id: move sid,
+            title: move title,
+            url: move url,
+            updated_at: move updated_at,
+            text: move text,
+            snippet: move snip,
+            vector_sim: 0.0,
+        })
+    }
+    out
+}
+
+priv struct OrKeyOrder {
+    pub matched_terms: u64,
+    pub best_rank: u64,
+    pub key: str,
+}
+
+/// Union per-term Porter-stemmed FTS5 BM25 queries across ALL deduplicated terms (up to 20),
+/// tracking exact FTS5 term-match counts per document and ranking the union before capping.
+priv fn fts_or_candidates(
+    mut db: bsqlite.Database,
+    terms: [str],
+    sources: [str],
+    max_total: u64,
+) -> OrCandidatePool needs { std.sys.Fs } fails { SearchError } {
+    if terms.len() == 0 {
+        return OrCandidatePool { items: [], fts_matched_terms: Map.new() }
+    }
+    let ordered = prioritize_terms(terms)
+    let term_count = ordered.len()
+    let per_term: u64 = {
+        let q = (max_total * 2) / term_count
+        if q > 25 { q } else { 25 }
+    }
+
+    let records: Map<str, Candidate> = Map.new()
+    let fts_counts: Map<str, u64> = Map.new()
+    let best_rank: Map<str, u64> = Map.new()
+
+    for i in 0..term_count {
+        let t = ordered[i]
+        let expr = "\"$t\""
+        let rows = fts_query_rows(mut db, expr, sources, terms, per_term, false)?
+        let seen_this_term: Set<str> = Set.new()
+        for r in 0..rows.len() {
+            let item = rows[r]
+            let key = "${item.source}\u{001f}${item.source_id}"
+            if seen_this_term.contains(key) { continue }
+            seen_this_term.insert(key.clone())
+
+            let prev_cnt = fts_counts.lookup(key) ?? 0
+            fts_counts.insert(key.clone(), prev_cnt + 1)
+
+            let prev_rank = best_rank.lookup(key) ?? 999999
+            if r < prev_rank {
+                best_rank.insert(key.clone(), r)
+            }
+
+            if !records.contains(key) {
+                records.insert(move key, Candidate {
+                    source: item.source.clone(),
+                    source_id: item.source_id.clone(),
+                    title: item.title.clone(),
+                    url: item.url.clone(),
+                    updated_at: item.updated_at.clone(),
+                    text: item.text.clone(),
+                    snippet: item.snippet.clone(),
+                    vector_sim: 0.0,
+                })
+            }
+        }
+    }
+
+    let keys = records.keys_view()
+    let ordered_keys: Vec<OrKeyOrder> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        ordered_keys.push(OrKeyOrder {
+            matched_terms: fts_counts.lookup(k) ?? 0,
+            best_rank: best_rank.lookup(k) ?? 999999,
+            key: k.clone(),
+        })
+    }
+    ordered_keys.sort_by { a, b =>
+        if a.matched_terms > b.matched_terms {
+            .Less
+        } else if a.matched_terms < b.matched_terms {
+            .Greater
+        } else if a.best_rank < b.best_rank {
+            .Less
+        } else {
+            .Greater
+        }
+    }
+
+    let out: Vec<Candidate> = Vec.with_capacity(if ordered_keys.len() < max_total { ordered_keys.len() } else { max_total })
+    for i in 0..ordered_keys.len() {
+        if out.len() >= max_total { break }
+        let .Some(item) = records.get_view(ordered_keys[i].key) else { continue }
+        out.push(Candidate {
+            source: item.source.clone(),
+            source_id: item.source_id.clone(),
+            title: item.title.clone(),
+            url: item.url.clone(),
+            updated_at: item.updated_at.clone(),
+            text: item.text.clone(),
+            snippet: item.snippet.clone(),
+            vector_sim: 0.0,
+        })
+    }
+
+    OrCandidatePool {
+        items: move out,
+        fts_matched_terms: move fts_counts,
+    }
+}
+
+priv fn make_fts_expr(words: [str], op: str) -> str {
+    let quoted: Vec<str> = Vec.with_capacity(words.len())
+    for i in 0..words.len() {
+        let w = words[i]
+        quoted.push("\"$w\"")
+    }
+    std.text.join(quoted, " $op ")
+}
+
+priv fn base_url_part(url: str) -> str {
+    let pos = url.find("#") catch { _ => return url.clone() }
+    url[0..pos].clone()
+}
+
+priv struct ScoredKey {
+    pub score: f64,
+    pub key: str,
+}
+
+@derive(Copy)
+priv struct RankedCand {
+    pub score: f64,
+    pub idx: u64,
+}
+
+priv fn accumulate_rrf(
+    items: [Candidate],
+    weight: f64,
+    exact_bonus: bool,
+    vec_bonus: bool,
+    mut fused: Map<str, f64>,
+    mut records: Map<str, Candidate>,
+) {
+    for rank in 0..items.len() {
+        let item = items[rank]
+        let key = "${item.source}\u{001f}${item.source_id}"
+        if !records.contains(key) {
+            records.insert(key.clone(), Candidate {
+                source: item.source.clone(),
+                source_id: item.source_id.clone(),
+                title: item.title.clone(),
+                url: item.url.clone(),
+                updated_at: item.updated_at.clone(),
+                text: item.text.clone(),
+                snippet: item.snippet.clone(),
+                vector_sim: item.vector_sim,
+            })
+        }
+        let add_score = weight / (60.0 + (rank + 1).to_f64())
+        if exact_bonus {
+            if rank == 0 {
+                add_score += 0.05
+            } else if rank <= 2 {
+                add_score += 0.02
+            }
+        } else if vec_bonus {
+            if rank == 0 && item.vector_sim >= 0.62 {
+                add_score += 0.03
+            } else if rank <= 2 && item.vector_sim >= 0.58 {
+                add_score += 0.015
+            }
+        }
+        let prev = fused.lookup(key) ?? 0.0
+        fused.insert(move key, prev + add_score)
+    }
+}
+
+priv fn contains_str(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+pub fn hybrid_search_with_model(
+    mut db: bsqlite.Database,
+    db_path: str,
+    query: str,
+    sources: [str],
+    limit: u64 = 8,
+    model: Option<BertModel> = .None,
+) -> SearchResponse needs { std.sys.Fs, std.sys.Clock, blas.Blas } fails { SearchError } {
+    let words = query_terms(query)?
+    let meaningful: Vec<str> = []
+    let seen_m: Set<str> = Set.new()
+    for i in 0..words.len() {
+        let lw = to_ascii_lower(words[i])
+        if !is_stop_word(lw) && !seen_m.contains(lw) {
+            seen_m.insert(lw.clone())
+            meaningful.push(move lw)
+            if meaningful.len() >= 20 { break }
+        }
+    }
+    let terms: Vec<str> = if !meaningful.is_empty() {
+        meaningful
+    } else {
+        let fallback: Vec<str> = []
+        for i in 0..words.len() {
+            if i >= 20 { break }
+            fallback.push(to_ascii_lower(words[i]))
+        }
+        fallback
+    }
+    let pool = if limit * 5 > 36 { limit * 5 } else { 36 }
+
+    // 1. Exact AND FTS5 BM25
+    let exact_expr = make_fts_expr(words.view_of(), "AND")
+    let exact_hits = fts_query_rows(mut db, exact_expr, sources, terms.view_of(), pool, false)?
+    let exact_found = !exact_hits.is_empty()
+
+    // 2. Pure-Blood BERT + Apple Accelerate dense vector cosine (embed query once)
+    let vector_hits: Vec<Candidate> = []
+    let memory_vec_hits: Vec<Candidate> = []
+    if model is .Some(m) {
+        let q_clean = query.trim()
+        let q_vec = m.embed("$QUERY_PREFIX$q_clean") catch { e => fail .Vec(.Bert(e)) }
+        let vhits = vector_search_with_qvec(mut db, db_path, q_vec.view_of(), sources, pool, 0.35) catch { e => fail .Vec(e) }
+        for i in 0..vhits.len() {
+            let vh = vhits[i]
+            vector_hits.push(Candidate {
+                source: vh.source.clone(),
+                source_id: vh.source_id.clone(),
+                title: vh.title.clone(),
+                url: vh.url.clone(),
+                updated_at: vh.updated_at.clone(),
+                text: vh.text.clone(),
+                snippet: vh.snippet.clone(),
+                vector_sim: vh.vector_sim,
+            })
+        }
+        if sources.len() == 0 || contains_str(sources, "memory") {
+            let mem_src: Vec<str> = ["memory"]
+            let mhits = vector_search_with_qvec(mut db, db_path, q_vec.view_of(), mem_src.view_of(), 12, 0.38) catch { e => fail .Vec(e) }
+            for i in 0..mhits.len() {
+                let vh = mhits[i]
+                memory_vec_hits.push(Candidate {
+                    source: vh.source.clone(),
+                    source_id: vh.source_id.clone(),
+                    title: vh.title.clone(),
+                    url: vh.url.clone(),
+                    updated_at: vh.updated_at.clone(),
+                    text: vh.text.clone(),
+                    snippet: vh.snippet.clone(),
+                    vector_sim: vh.vector_sim,
+                })
+            }
+        }
+    }
+
+    // 3. Relaxed OR FTS5 (all deduplicated terms + Porter-stemmed match tracking) + trigram rerank
+    let or_pool = if !terms.is_empty() {
+        fts_or_candidates(mut db, terms.view_of(), sources, 120)?
+    } else {
+        OrCandidatePool { items: [], fts_matched_terms: Map.new() }
+    }
+    let q_counts = trigram_counts(std.text.join(terms, " "))
+    let q_norm = trigram_norm(q_counts)
+    let min_terms: u64 = if terms.len() >= 2 { 2 } else { 1 }
+
+    let relaxed_scored: Vec<RankedCand> = []
+    for i in 0..or_pool.items.len() {
+        let item = or_pool.items[i]
+        let key = "${item.source}\u{001f}${item.source_id}"
+        let fts_matched = or_pool.fts_matched_terms.lookup(key) ?? 0
+        let text_matched = count_text_term_matches(item.title, item.text, terms.view_of())
+        let matched = if fts_matched > text_matched { fts_matched } else { text_matched }
+        if matched < min_terms && !exact_found { continue }
+        let cov = matched.to_f64() / (if terms.len() > 0 { terms.len().to_f64() } else { 1.0 })
+        let sim = trigram_cosine(q_counts, q_norm, "${item.title} ${item.snippet} ${safe_prefix(item.text, 1200)}")
+        relaxed_scored.push(RankedCand { score: cov * 0.65 + sim * 0.35, idx: i })
+    }
+    relaxed_scored.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    }
+    let relaxed_hits: Vec<Candidate> = []
+    for i in 0..relaxed_scored.len() {
+        if i >= pool { break }
+        let item = or_pool.items[relaxed_scored[i].idx]
+        relaxed_hits.push(Candidate {
+            source: item.source.clone(),
+            source_id: item.source_id.clone(),
+            title: item.title.clone(),
+            url: item.url.clone(),
+            updated_at: item.updated_at.clone(),
+            text: item.text.clone(),
+            snippet: item.snippet.clone(),
+            vector_sim: 0.0,
+        })
+    }
+
+    // 4. Dedicated curated memory lexical probe
+    let memory_hits: Vec<Candidate> = []
+    if (sources.len() == 0 || contains_str(sources, "memory")) && !terms.is_empty() {
+        let mem_src: Vec<str> = ["memory"]
+        let mem_pool = fts_or_candidates(mut db, terms.view_of(), mem_src.view_of(), 24)?
+        let mem_scored: Vec<RankedCand> = []
+        for i in 0..mem_pool.items.len() {
+            let item = mem_pool.items[i]
+            let key = "${item.source}\u{001f}${item.source_id}"
+            let fts_matched = mem_pool.fts_matched_terms.lookup(key) ?? 0
+            let text_matched = count_text_term_matches(item.title, item.text, terms.view_of())
+            let matched = if fts_matched > text_matched { fts_matched } else { text_matched }
+            if matched >= min_terms {
+                let cov = matched.to_f64() / terms.len().to_f64()
+                let sim = trigram_cosine(q_counts, q_norm, "${item.title} ${safe_prefix(item.text, 1500)}")
+                mem_scored.push(RankedCand { score: cov * 0.70 + sim * 0.30, idx: i })
+            }
+        }
+        mem_scored.sort_by { a, b =>
+            if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+        }
+        for i in 0..mem_scored.len() {
+            if i >= 12 { break }
+            let item = mem_pool.items[mem_scored[i].idx]
+            memory_hits.push(Candidate {
+                source: item.source.clone(),
+                source_id: item.source_id.clone(),
+                title: item.title.clone(),
+                url: item.url.clone(),
+                updated_at: item.updated_at.clone(),
+                text: item.text.clone(),
+                snippet: item.snippet.clone(),
+                vector_sim: 0.0,
+            })
+        }
+    }
+
+    // 4-way RRF fusion
+    let fused: Map<str, f64> = Map.new()
+    let records: Map<str, Candidate> = Map.new()
+    accumulate_rrf(exact_hits.view_of(), 1.0, true, false, mut fused, mut records)
+    accumulate_rrf(vector_hits.view_of(), 1.15, false, true, mut fused, mut records)
+    accumulate_rrf(relaxed_hits.view_of(), if !vector_hits.is_empty() { 0.50 } else { 0.65 }, false, false, mut fused, mut records)
+    accumulate_rrf(memory_hits.view_of(), if !memory_vec_hits.is_empty() { 0.85 } else { 0.95 }, false, false, mut fused, mut records)
+    accumulate_rrf(memory_vec_hits.view_of(), 0.90, false, false, mut fused, mut records)
+
+    let now_secs = std.sys.Clock.wall().ns / 1000000000
+    let keys = fused.keys_view()
+    let scored: Vec<ScoredKey> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let rrf = fused.lookup(k) ?? 0.0
+        let .Some(rec) = records.get_view(k) else { continue }
+        let mult = source_multiplier(rec.source, rec.updated_at, now_secs)
+        scored.push(ScoredKey { score: rrf * mult, key: k.clone() })
+    }
+    scored.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    }
+
+    // MMR Jaccard dedup + max 2 per base URL
+    let selected: Vec<SearchResult> = []
+    let selected_bigrams: Vec<Set<str>> = []
+    let url_counts: Map<str, u64> = Map.new()
+    for i in 0..scored.len() {
+        let .Some(item) = records.get_view(scored[i].key) else { continue }
+        let burl = base_url_part(item.url)
+        let ucnt = url_counts.lookup(burl) ?? 0
+        if ucnt >= 2 { continue }
+        let bg_src = if item.snippet != "" { item.snippet.clone() } else { safe_prefix(item.text, 400) }
+        let bg = word_bigrams(bg_src)
+        let dup = for prev_i in 0..selected_bigrams.len() {
+            if jaccard(bg, selected_bigrams[prev_i]) > 0.60 {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup { continue }
+        selected_bigrams.push(move bg)
+        url_counts.insert(move burl, ucnt + 1)
+        selected.push(SearchResult {
+            source: item.source.clone(),
+            source_id: item.source_id.clone(),
+            title: safe_prefix(item.title, 180),
+            url: item.url.clone(),
+            updated_at: item.updated_at.clone(),
+            snippet: safe_prefix(item.snippet, 380),
+            selected_by: [],
+            git_ancestry: .None,
+        })
+        if selected.len() >= limit { break }
+    }
+
+    SearchResponse {
+        exact_found: exact_found,
+        used_vectors: !vector_hits.is_empty() || !memory_vec_hits.is_empty(),
+        results: move selected,
+    }
+}
+
+pub fn check_evidence_with_model(
+    mut db: bsqlite.Database,
+    db_path: str,
+    query: str,
+    sources: [str],
+    limit: u64 = 8,
+    model: Option<BertModel> = .None,
+) -> CheckReport needs { std.sys.Fs, std.sys.Clock, blas.Blas } fails { SearchError } {
+    let words = query_terms(query)?
+    let resp = hybrid_search_with_model(mut db, db_path, query, sources, limit, model)?
+    let partial = !resp.exact_found
+
+    let results: Vec<SearchResult> = []
+    let key_to_idx: Map<str, u64> = Map.new()
+    for i in 0..resp.results.len() {
+        let r = resp.results[i]
+        let rank = i + 1
+        let key = "${r.source}\u{001f}${r.source_id}"
+        key_to_idx.insert(move key, results.len())
+        results.push(SearchResult {
+            source: r.source.clone(),
+            source_id: r.source_id.clone(),
+            title: r.title.clone(),
+            url: r.url.clone(),
+            updated_at: r.updated_at.clone(),
+            snippet: r.snippet.clone(),
+            selected_by: ["relevance #$rank"],
+            git_ancestry: .None,
+        })
+    }
+
+    if !partial {
+        let avail: Vec<str> = if sources.len() > 0 {
+            let v: Vec<str> = []
+            for i in 0..sources.len() { v.push(sources[i].clone()) }
+            v
+        } else {
+            let rs = db.query("SELECT DISTINCT source FROM docs ORDER BY source") catch {
+                e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+            }
+            let v: Vec<str> = []
+            for r in 0..rs.len() { v.push(val_str(rs.rows[r].vals[0].clone())) }
+            v
+        }
+        let exact_expr = make_fts_expr(words.view_of(), "AND")
+        for s_idx in 0..avail.len() {
+            let src = avail[s_idx]
+            let one_src: Vec<str> = [src.clone()]
+            let newest = fts_query_rows(mut db, exact_expr, one_src.view_of(), words.view_of(), 1, true)?
+            for j in 0..newest.len() {
+                let row = newest[j]
+                let key = "${row.source}\u{001f}${row.source_id}"
+                if key_to_idx.lookup(key) is .Some(idx) {
+                    results[idx].selected_by.push("newest in $src")
+                } else {
+                    key_to_idx.insert(move key, results.len())
+                    results.push(SearchResult {
+                        source: row.source.clone(),
+                        source_id: row.source_id.clone(),
+                        title: safe_prefix(row.title, 180),
+                        url: row.url.clone(),
+                        updated_at: row.updated_at.clone(),
+                        snippet: safe_prefix(row.snippet, 380),
+                        selected_by: ["newest in $src"],
+                        git_ancestry: .None,
+                    })
+                }
+            }
+        }
+    }
+
+    // Pure-Blood Git ancestry verification on git-* hits
+    let repo_paths: Map<str, str> = Map.new()
+    let rrs_res = try db.query("SELECT source, path FROM repositories")
+    if rrs_res is .Ok(rrs) {
+        for r in 0..rrs.len() {
+            repo_paths.insert(val_str(rrs.rows[r].vals[0].clone()), val_str(rrs.rows[r].vals[1].clone()))
+        }
+    }
+    let has_git = false
+    let git_groups: Map<str, Vec<str>> = Map.new()
+    for i in 0..results.len() {
+        if results[i].source.starts_with("git-") {
+            has_git = true
+            results[i].git_ancestry = .Some("unknown (no local default ref or repository)")
+            let src = results[i].source.clone()
+            let shas = git_groups.lookup(src) ?? []
+            shas.push(results[i].source_id.clone())
+            git_groups.insert(move src, move shas)
+        }
+    }
+    let g_keys = git_groups.keys_view()
+    for gi in 0..g_keys.len() {
+        let src = g_keys[gi]
+        let .Some(rpath) = repo_paths.lookup(src) else { continue }
+        let .Some(shas) = git_groups.lookup(src) else { continue }
+        let statuses = check_repo_ancestry(rpath, shas.view_of())
+        for i in 0..results.len() {
+            if results[i].source == src {
+                if statuses.lookup(results[i].source_id) is .Some(st) {
+                    results[i].git_ancestry = .Some(move st)
+                }
+            }
+        }
+    }
+
+    let match_desc = if !partial {
+        if resp.used_vectors {
+            "Hybrid exact + neural matches across title and body."
+        } else {
+            "All terms matched."
+        }
+    } else if resp.used_vectors {
+        "Neural semantic + partial keyword matches."
+    } else {
+        "Partial keyword matches."
+    }
+    let git_scope: Option<str> = if has_git {
+        .Some("Ancestry checks the exact SHA against this machine's fetched default branch. Squash merges can have a different SHA.")
+    } else {
+        .None
+    }
+
+    CheckReport {
+        scope: "Historical evidence from local snapshots. Verify consequential claims against their owning source.",
+        match_desc: move match_desc,
+        terms: move words,
+        used_vectors: resp.used_vectors,
+        git_scope: move git_scope,
+        results: move results,
+    }
+}
+
+/// Cross-reference recent PR review feedback against coding-agent transcripts.
+pub fn build_retrospective(
+    mut db: bsqlite.Database,
+    db_path: str,
+    days: u64 = 14,
+    limit: u64 = 10,
+    model: Option<BertModel> = .None,
+) -> RetrospectiveReport needs { std.sys.Fs, std.sys.Clock, blas.Blas } fails { SearchError } {
+    let now_secs = std.sys.Clock.wall().ns / 1000000000
+    let lookback_secs = days.to_i64() * 86400
+    let cutoff_secs = if now_secs > lookback_secs { now_secs - lookback_secs } else { 0 }
+    let cutoff = format_utc_seconds(cutoff_secs)
+
+    let sql = """
+        SELECT source, title, url, updated_at, text
+        FROM docs
+        WHERE source IN ('pr-review', 'pr-inline', 'pr-discussion', 'github-pr')
+          AND updated_at >= ?
+        ORDER BY updated_at DESC
+        LIMIT $limit
+    """
+    let params: Vec<bsqlite.OwnedVal> = [text_val(cutoff)]
+    let rs = db.query_params(sql, params.view_of()) catch {
+        e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+    }
+
+    let chat_sources: Vec<str> = ["claude-chat", "codex-chat", "cursor-chat", "grok-chat"]
+    let items: Vec<RetrospectiveItem> = Vec.with_capacity(rs.len())
+    for r in 0..rs.len() {
+        let row = rs.rows[r]
+        let src = val_str(row.vals[0].clone())
+        let title = val_str(row.vals[1].clone())
+        let url = val_str(row.vals[2].clone())
+        let updated_at = val_str(row.vals[3].clone())
+        let body = val_str(row.vals[4].clone())
+        let excerpt = safe_prefix(collapse_ws(body), 300)
+
+        let probe = safe_prefix(collapse_ws("$title $body"), 240)
+        let related: Vec<SearchResult> = if probe != "" {
+            let res = try hybrid_search_with_model(mut db, db_path, probe, chat_sources.view_of(), 3, model)
+            if res is .Ok(sr) { sr.results } else { [] }
+        } else {
+            []
+        }
+
+        items.push(RetrospectiveItem {
+            source: move src,
+            title: safe_prefix(title, 180),
+            url: move url,
+            updated_at: move updated_at,
+            excerpt: move excerpt,
+            related_sessions: move related,
+        })
+    }
+
+    RetrospectiveReport {
+        days: days,
+        cutoff_utc: move cutoff,
+        review_count: items.len(),
+        items: move items,
+    }
+}
+
+test "relaxed-OR queries all >12 terms, counts Porter stems, and highlights dense snippet windows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mentat-or-snip")?
+        defer { tmp.close() catch { _ => {} } }
+        let db_path = std.path.join(tmp.path(), "recall.sqlite3")
+        let db = open_rw(db_path)?
+        defer { db.close() }
+
+        // Seed 30 distractor docs matching early generic words, plus 1 target doc matching terms #13 and #14 via Porter stems.
+        for i in 0..30 {
+            upsert_doc(mut db, DocInput {
+                owner: "d:$i",
+                source: "claude-chat",
+                source_id: "noise-$i",
+                title: "Generic build note $i",
+                body: "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu routine log entry $i.",
+                url: "file:///noise/$i.jsonl",
+                updated_at: "2026-12-20T12:00:00Z",
+            })?
+        }
+
+        let long_body = """
+Intro paragraph mentions retry once at the start. Filler section discussing unrelated configuration flags, build caches, logging formats, and deployment metrics across many sentences so the early mention is far away from the dense cluster. More filler about container startup probes, health checks, and worker queues before getting to the root cause. Root cause: database connection pool migrated cleanly after backpressure throttled stalled sockets.
+"""
+        upsert_doc(mut db, DocInput {
+            owner: "target:1",
+            source: "memory",
+            source_id: "target-doc",
+            title: "Pool Migration Postmortem",
+            body: long_body,
+            url: "file:///postmortem.md",
+            updated_at: "2026-12-21T12:00:00Z",
+        })?
+
+        provide { blas.cblas.Live } {
+            // Query has 14 meaningful terms; terms #13 ("migrating") and #14 ("backpressure") only match target-doc
+            // AND "migrating" only matches "migrated" via Porter stemming!
+            let q = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu migrating backpressure"
+            let resp = hybrid_search_with_model(mut db, db_path, q, [], 5, .None)?
+            assert !resp.exact_found
+            let found_target = false
+            for i in 0..resp.results.len() {
+                if resp.results[i].source_id == "target-doc" {
+                    found_target = true
+                    // Snippet must select the dense root-cause window and bracket matched terms (including stemmed [migrated] and [backpressure])
+                    assert resp.results[i].snippet.contains("[migrated]")
+                    assert resp.results[i].snippet.contains("[backpressure]")
+                }
+            }
+            assert found_target
+        }
+    }
+}
+
+test "hybrid search, check_evidence, and retrospective work end to end" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mentat-search")?
+        defer { tmp.close() catch { _ => {} } }
+        let db_path = std.path.join(tmp.path(), "recall.sqlite3")
+        let db = open_rw(db_path)?
+        defer { db.close() }
+
+        upsert_doc(mut db, DocInput {
+            owner: "m:1",
+            source: "memory",
+            source_id: "doc-oauth",
+            title: "Mobile OAuth Refresh",
+            body: "Rotating OAuth2 refresh tokens failed on iOS clients because of a 90-second clock skew window.",
+            url: "file:///oauth.md",
+            updated_at: "2026-12-20T12:00:00Z",
+        })?
+        upsert_doc(mut db, DocInput {
+            owner: "m:2",
+            source: "claude-chat",
+            source_id: "chat-1",
+            title: "Retry queue backoff",
+            body: "Added exponential jitter backoff to worker retry queue to stop thundering herds.",
+            url: "file:///chat1.jsonl",
+            updated_at: "2026-12-26T12:00:00Z",
+        })?
+        upsert_doc(mut db, DocInput {
+            owner: "gh:1",
+            source: "pr-inline",
+            source_id: "org/repo#inline-1",
+            title: "org/repo inline review on worker.ts (reviewer)",
+            body: "Please add exponential jitter backoff to the retry queue so workers do not thundering-herd.",
+            url: "https://github.com/org/repo/pull/42#discussion_r1",
+            updated_at: "2026-12-27T12:00:00Z",
+        })?
+
+        provide { blas.cblas.Live } {
+            // 1. Lexical check + bracket highlighting
+            let lex = hybrid_search_with_model(mut db, db_path, "exponential jitter backoff", [], 5, .None)?
+            assert lex.exact_found
+            assert !lex.used_vectors
+            assert lex.results.len() >= 1
+            assert lex.results[0].snippet.contains("[exponential]")
+
+            // 2. Retrospective cross-references PR review to claude-chat session
+            let retro = build_retrospective(mut db, db_path, 30, 5, .None)?
+            assert retro.review_count == 1
+            assert retro.items[0].related_sessions.len() >= 1
+            assert retro.items[0].related_sessions[0].source_id == "chat-1"
+
+            // 3. Semantic hybrid check when local model is available
+            let home = std.sys.Env.var("HOME") ?? ""
+            let mpath = "$home/.cache/mentat/models/$DEFAULT_MODEL_FILENAME"
+            if std.sys.Fs.exists(mpath)? {
+                let _ = embed_missing(mut db, db_path, .Some(mpath.clone()), 10, [], false)?
+                let model = BertModel.load(mpath)?
+                let rep = check_evidence_with_model(mut db, db_path, "why did mobile authentication renewal break", [], 5, .Some(model))?
+                assert rep.used_vectors
+                assert rep.results.len() >= 1
+                assert rep.results[0].source_id == "doc-oauth"
+            }
+        }
+    }
+}

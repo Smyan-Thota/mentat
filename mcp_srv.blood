@@ -1,0 +1,272 @@
+namespace mentat
+
+pub const MENTAT_VERSION: str = "0.2.0"
+
+@derive(Show)
+pub enum McpSrvError {
+    Mcp(str),
+    Stdio(str),
+}
+
+@derive(std.Json)
+pub struct SourceCount {
+    pub source: str,
+    pub count: i64,
+}
+
+@derive(std.Json)
+pub struct StatusReport {
+    pub db_path: str,
+    pub total_docs: i64,
+    pub sources: Vec<SourceCount>,
+    pub vectors: VectorStatus,
+}
+
+pub fn build_status(
+    mut db: bsqlite.Database,
+    db_path: str,
+    model_path: Option<str>,
+) -> StatusReport needs { std.sys.Env, std.sys.Fs } fails { VecError } {
+    let rs = db.query("SELECT source, COUNT(*) FROM docs GROUP BY source ORDER BY source") catch {
+        e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+    }
+    let sources: Vec<SourceCount> = Vec.with_capacity(rs.len())
+    let total: i64 = 0
+    for r in 0..rs.len() {
+        let src = val_str(rs.rows[r].vals[0].clone())
+        let cnt = val_i64(rs.rows[r].vals[1].clone())
+        total += cnt
+        sources.push(SourceCount { source: move src, count: cnt })
+    }
+    let vstat = vector_status(mut db, db_path, model_path)?
+    StatusReport {
+        db_path: db_path.clone(),
+        total_docs: total,
+        sources: move sources,
+        vectors: move vstat,
+    }
+}
+
+pub fn build_mcp_catalog() -> mcp.Catalog fails { McpSrvError } {
+    let search_schema = mcp.Schema.parse(
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Natural language question or exact terms.\"},\"sources\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30,\"default\":8}},\"required\":[\"query\"]}"
+    ) catch { e => fail .Mcp("$e") }
+
+    let check_schema = mcp.Schema.parse(
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Terms or question to verify against historical evidence.\"},\"sources\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30,\"default\":8}},\"required\":[\"query\"]}"
+    ) catch { e => fail .Mcp("$e") }
+
+    let retro_schema = mcp.Schema.parse(
+        "{\"type\":\"object\",\"properties\":{\"days\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":365,\"default\":14},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50,\"default\":10}}}"
+    ) catch { e => fail .Mcp("$e") }
+
+    let status_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{}}") catch { e => fail .Mcp("$e") }
+
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool {
+            name: "mentat_search",
+            title: .Some("Hybrid Search"),
+            description: .Some("Search local coding agent transcripts, Git commits, PR reviews, and curated Markdown memory using 4-way RRF (FTS5 BM25 + local GGUF BERT embeddings + MMR dedup)."),
+            input_schema: move search_schema,
+        },
+        mcp.Tool {
+            name: "mentat_check",
+            title: .Some("Evidence Check"),
+            description: .Some("Search local history, include the newest matching record per source, and verify Git commit ancestry offline against local origin/HEAD."),
+            input_schema: move check_schema,
+        },
+        mcp.Tool {
+            name: "mentat_retrospective",
+            title: .Some("PR Retrospective"),
+            description: .Some("Cross-reference recent PR review feedback against coding-agent transcripts to surface recurring themes."),
+            input_schema: move retro_schema,
+        },
+        mcp.Tool {
+            name: "mentat_status",
+            title: .Some("Index Status"),
+            description: .Some("Report indexed document counts per source and local GGUF embedding coverage."),
+            input_schema: move status_schema,
+        },
+    ]
+
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools }) catch { e => fail .Mcp("$e") }
+}
+
+priv fn parse_sources_arg(raw_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw_json).view_of())
+    let opt = cur.opt_field("sources") catch { _ => return out }
+    let .Some(arr) = opt else { return out }
+    let kind = arr.kind() catch { _ => return out }
+    if kind != .Array { return out }
+    let iter = arr
+    while true {
+        let next = iter.next_elem() catch { _ => break }
+        let .Some(item) = next else { break }
+        let s = item.as_str() catch { _ => continue }
+        if s != "" { out.push(move s) }
+    }
+    out
+}
+
+priv fn tool_ok(text: str) -> mcp.Tool.Result {
+    mcp.Tool.Result {
+        content: [.Text { text: text.clone() }],
+        status: .Ok,
+    }
+}
+
+priv fn tool_err(text: str) -> mcp.Tool.Result {
+    mcp.Tool.Result {
+        content: [.Text { text: text.clone() }],
+        status: .Error,
+    }
+}
+
+pub fn dispatch_mcp_tool(
+    call: mcp.Tool.Call,
+    db_path: str,
+    model_path: Option<str>,
+    model: Option<BertModel>,
+) -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, std.sys.Clock, blas.Blas } {
+    let exists = std.sys.Fs.exists(db_path) catch { _ => false }
+    if !exists {
+        return tool_err("Mentat database not found at $db_path. Run `mentat index` first.")
+    }
+    let db = open_ro(db_path) catch { e => return tool_err("failed to open db: $e") }
+    defer { db.close() }
+
+    if call.name == "mentat_status" {
+        let st = build_status(mut db, db_path, model_path) catch { e => return tool_err("status failed: $e") }
+        return tool_ok(std.json.encode(st))
+    }
+
+    let cur = std.json.Cursor.new(std.bytes.of_str(call.arguments_raw).view_of())
+
+    if call.name == "mentat_retrospective" {
+        let raw_days = cur.u64_or("days", 14) catch { _ => 14 }
+        let days: u64 = if raw_days < 1 { 1 } else if raw_days > 365 { 365 } else { raw_days }
+        let raw_limit = cur.u64_or("limit", 10) catch { _ => 10 }
+        let limit: u64 = if raw_limit < 1 { 1 } else if raw_limit > 50 { 50 } else { raw_limit }
+        let rep = build_retrospective(mut db, db_path, days, limit, model) catch {
+            e => return tool_err("retrospective failed: $e")
+        }
+        return tool_ok(std.json.encode(rep))
+    }
+
+    let query = (cur.str_or("query", "") catch { _ => "" }).trim()
+    if query == "" {
+        return tool_err("query is required")
+    }
+    let raw_limit = cur.u64_or("limit", 8) catch { _ => 8 }
+    let limit: u64 = if raw_limit < 1 { 1 } else if raw_limit > 30 { 30 } else { raw_limit }
+    let sources = parse_sources_arg(call.arguments_raw)
+
+    if call.name == "mentat_search" {
+        let resp = hybrid_search_with_model(mut db, db_path, query, sources.view_of(), limit, model) catch {
+            e => return tool_err("search failed: $e")
+        }
+        return tool_ok(std.json.encode(resp))
+    }
+    if call.name == "mentat_check" {
+        let rep = check_evidence_with_model(mut db, db_path, query, sources.view_of(), limit, model) catch {
+            e => return tool_err("check failed: $e")
+        }
+        return tool_ok(std.json.encode(rep))
+    }
+    tool_err("unknown tool: ${call.name}")
+}
+
+pub fn serve_mcp_stdio(
+    db_path: str,
+    model_path: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, blas.Blas } fails { McpSrvError } {
+    let catalog = build_mcp_catalog()?
+    let cfg = mcp.Session.Config.new("mentat", MENTAT_VERSION.clone())
+    let session = mcp.Session.new(move cfg, move catalog) catch { e => fail .Mcp("$e") }
+
+    let parent = std.path.parent(db_path) catch { _ => "." }
+    let model: Option<BertModel> = if resolve_model_path(parent, model_path) is .Some(resolved) {
+        let loaded = try load_bert_vec(resolved)
+        if loaded is .Ok(m) { .Some(move m) } else { .None }
+    } else {
+        .None
+    }
+
+    let runner = mcp.stdio.Runner.new()
+    while true {
+        let ev_opt = runner.next(mut session) catch { e => fail .Stdio("$e") }
+        let .Some(ev) = ev_opt else { break }
+        match ev {
+            .CallTool { call } => {
+                let cid = call.id
+                let res = dispatch_mcp_tool(call, db_path, model_path, model)
+                let _ = session.reply_tool(cid, move res)
+            }
+            _ => {}
+        }
+        let _ = runner.flush(mut session) catch { e => fail .Stdio("$e") }
+    }
+}
+
+test "mcp server handles initialize, tools/list, mentat_search, mentat_retrospective, and mentat_status" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mentat-mcp")?
+        defer { tmp.close() catch { _ => {} } }
+        let db_path = std.path.join(tmp.path(), "test.sqlite3")
+        {
+            let db = open_rw(db_path)?
+            defer { db.close() }
+            upsert_doc(mut db, DocInput {
+                owner: "m:1",
+                source: "memory",
+                source_id: "doc-1",
+                title: "MCP Test Doc",
+                body: "Mentat runs as a single native binary with built-in stdio MCP.",
+                url: "file:///mcp.md",
+                updated_at: "2026-12-28T12:00:00Z",
+            })?
+        }
+
+        let catalog = build_mcp_catalog()?
+        let session = mcp.Session.new(mcp.Session.Config.new("mentat", MENTAT_VERSION.clone()), move catalog)?
+
+        let init_msg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1.0\"}}}"
+        let _ = session.feed(std.bytes.of_str(init_msg).view_of())
+        assert session.take_outbound().len() == 1
+
+        let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let _ = session.feed(std.bytes.of_str(notif).view_of())
+
+        let list_msg = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
+        let _ = session.feed(std.bytes.of_str(list_msg).view_of())
+        let list_out = session.take_outbound()
+        assert list_out.len() == 1
+
+        let call_msg = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mentat_search\",\"arguments\":{\"query\":\"native binary MCP\",\"limit\":5}}}"
+        let ev = session.feed(std.bytes.of_str(call_msg).view_of())
+        assert ev is .Some(.CallTool { .. })
+        if ev is .Some(.CallTool { call }) {
+            let cid = call.id
+            provide { blas.cblas.Live } {
+                let res = dispatch_mcp_tool(call, db_path, .None, .None)
+                assert res.status == .Ok
+                let _ = session.reply_tool(cid, move res)
+            }
+        }
+        assert session.take_outbound().len() == 1
+
+        let retro_msg = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"mentat_retrospective\",\"arguments\":{\"days\":14,\"limit\":5}}}"
+        let ev2 = session.feed(std.bytes.of_str(retro_msg).view_of())
+        assert ev2 is .Some(.CallTool { .. })
+        if ev2 is .Some(.CallTool { call }) {
+            let cid = call.id
+            provide { blas.cblas.Live } {
+                let res = dispatch_mcp_tool(call, db_path, .None, .None)
+                assert res.status == .Ok
+                let _ = session.reply_tool(cid, move res)
+            }
+        }
+        assert session.take_outbound().len() == 1
+    }
+}

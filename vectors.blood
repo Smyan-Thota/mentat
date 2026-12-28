@@ -1,0 +1,848 @@
+namespace mentat
+
+pub const VEC_DIM: u64 = 768
+pub const VEC_MODEL_NAME: str = "bge-base-en-v1.5"
+pub const CHUNK_CHARS: u64 = 850
+pub const CHUNK_OVERLAP: u64 = 120
+pub const QUERY_PREFIX: str = "Represent this sentence for searching relevant passages: "
+
+@derive(Show)
+pub enum VecError {
+    Store(StoreError),
+    Bert(BertError),
+    Io(str),
+    Blas(str),
+}
+
+@derive(std.Json)
+pub struct SidecarMeta {
+    pub count: u64,
+    pub max_doc_id: i64,
+    pub model: str,
+    pub dim: u64,
+}
+
+@derive(std.Json)
+pub struct VectorStatus {
+    pub available: bool,
+    pub model: str,
+    pub model_path: str,
+    pub covered_docs: i64,
+    pub total_docs: i64,
+    pub chunks: i64,
+    pub sidecar_mb: f64,
+}
+
+@derive(std.Json)
+pub struct EmbedReport {
+    pub available: bool,
+    pub model: str,
+    pub embedded_docs: u64,
+    pub embedded_chunks: u64,
+    pub covered_docs: i64,
+    pub total_docs: i64,
+    pub total_chunks: i64,
+}
+
+pub struct VectorHit {
+    pub doc_id: i64,
+    pub source: str,
+    pub source_id: str,
+    pub title: str,
+    pub url: str,
+    pub updated_at: str,
+    pub text: str,
+    pub snippet: str,
+    pub vector_sim: f64,
+}
+
+pub fn safe_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let lo = if start >= n { n } else { s.floor_char_boundary(start) }
+    let hi = if end >= n { n } else { s.floor_char_boundary(end) }
+    if hi <= lo { return "" }
+    s[lo..hi].clone()
+}
+
+pub fn safe_prefix(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let hi = s.floor_char_boundary(max_bytes)
+    s[0..hi].clone()
+}
+
+pub fn collapse_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let in_ws = true
+    for i in 0..n {
+        let b = s.byte(i)
+        let ws = b == 32 || b == 9 || b == 10 || b == 13
+        if ws {
+            if !in_ws {
+                out.push_byte(32)
+                in_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            in_ws = false
+        }
+    }
+    let res = out.to_str() catch { _ => s.clone() }
+    res.trim()
+}
+
+priv fn is_full_coverage_source(source: str) -> bool {
+    source == "memory" || source == "archive"
+}
+
+priv fn is_long_doc_source(source: str) -> bool {
+    source == "codex-summary" || source == "notion" || source == "github-pr" || source == "pr-history"
+}
+
+pub fn split_spans(source: str, text: str) -> Vec<(u64, u64)> {
+    let max_chunks: u64 = if is_full_coverage_source(source) {
+        20
+    } else if is_long_doc_source(source) {
+        6
+    } else {
+        2
+    }
+    let body = text.trim()
+    if body == "" { return [] }
+    let blen = body.len()
+    let step: u64 = if CHUNK_CHARS > CHUNK_OVERLAP + 200 { CHUNK_CHARS - CHUNK_OVERLAP } else { 200 }
+    let spans: Vec<(u64, u64)> = []
+
+    if is_full_coverage_source(source) && body.contains("\n## ") {
+        let sec_starts: Vec<u64> = [0]
+        let pos: u64 = 0
+        while pos < blen {
+            let found = body.find_from("\n## ", pos) catch { _ => break }
+            sec_starts.push(found + 1)
+            pos = found + 4
+        }
+        sec_starts.push(blen)
+
+        for i in 0..(sec_starts.len() - 1) {
+            if spans.len() >= max_chunks { break }
+            let s_start = sec_starts[i]
+            let s_end = sec_starts[i + 1]
+            if s_end <= s_start { continue }
+            if s_end - s_start <= CHUNK_CHARS {
+                if safe_slice(body, s_start, s_end).trim() != "" {
+                    spans.push((s_start, s_end))
+                }
+            } else {
+                let sub = s_start
+                while sub < s_end && spans.len() < max_chunks {
+                    let sub_end = if sub + CHUNK_CHARS < s_end { sub + CHUNK_CHARS } else { s_end }
+                    let c_start = body.floor_char_boundary(sub)
+                    let c_end = if sub_end >= blen { blen } else { body.floor_char_boundary(sub_end) }
+                    if c_end > c_start && body[c_start..c_end].trim() != "" {
+                        spans.push((c_start, c_end))
+                    }
+                    if sub_end >= s_end { break }
+                    sub += step
+                }
+            }
+        }
+        if !spans.is_empty() { return spans }
+    }
+
+    let start: u64 = 0
+    while start < blen && spans.len() < max_chunks {
+        let end = if start + CHUNK_CHARS < blen { start + CHUNK_CHARS } else { blen }
+        let c_start = body.floor_char_boundary(start)
+        let c_end = if end >= blen { blen } else { body.floor_char_boundary(end) }
+        if c_end > c_start && body[c_start..c_end].trim() != "" {
+            spans.push((c_start, c_end))
+        }
+        if end >= blen { break }
+        start += step
+    }
+    spans
+}
+
+pub fn chunk_document(source: str, title: str, text: str) -> Vec<str> {
+    let hdr = safe_prefix(title, 180)
+    let body = text.trim()
+    let spans = split_spans(source, body)
+    if spans.is_empty() {
+        return [hdr.trim()]
+    }
+    let out: Vec<str> = Vec.with_capacity(spans.len())
+    for i in 0..spans.len() {
+        let (s, e) = spans[i]
+        let piece = safe_slice(body, s, e).trim()
+        out.push("$hdr\n$piece")
+    }
+    out
+}
+
+pub fn chunk_snippet(source: str, title: str, text: str, chunk_idx: i64, max_chars: u64 = 380) -> str {
+    let body = text.trim()
+    if body == "" { return safe_prefix(title, max_chars) }
+    let spans = split_spans(source, body)
+    let start: u64 = 0
+    let end: u64 = if max_chars + 40 < body.len() { max_chars + 40 } else { body.len() }
+    if chunk_idx >= 0 {
+        let ci = chunk_idx.to_u64()
+        if ci < spans.len() {
+            let (s, e) = spans[ci]
+            start = s
+            end = e
+        }
+    }
+    let cap_end = if start + max_chars + 40 < end { start + max_chars + 40 } else { end }
+    let piece = collapse_ws(safe_slice(body, start, cap_end))
+    if start > 0 {
+        piece = "… $piece"
+    }
+    if start + max_chars + 40 < body.len() {
+        let trimmed = safe_prefix(piece, if max_chars > 4 { max_chars - 4 } else { max_chars }).trim()
+        piece = "$trimmed …"
+    }
+    safe_prefix(piece, max_chars)
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10 { 48 + v } else { 87 + v }
+}
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex_nibble(b >> 4))
+        out.push_byte(hex_nibble(b & 15))
+    }
+    out.to_str() catch { _ => "" }
+}
+
+pub fn content_digest(source: str, title: str, text: str) -> str {
+    let h = std.crypto.Sha256.new()
+    let zero: Vec<u8> = [0u8]
+    h.update(std.bytes.of_str(source).view_of())
+    h.update(zero.view_of())
+    h.update(std.bytes.of_str(safe_prefix(title, 180)).view_of())
+    h.update(zero.view_of())
+    h.update(std.bytes.of_str(safe_prefix(text, 8000)).view_of())
+    let digest = h.finish()
+    let prefix: Vec<u8> = Vec.with_capacity(8)
+    for i in 0..8 {
+        prefix.push(digest[i])
+    }
+    hex_encode(prefix.view_of())
+}
+
+pub fn resolve_model_path(data_dir: str, configured: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let cands: Vec<str> = []
+    if std.sys.Env.var("MENTAT_GGUF_MODEL") is .Some(env_p) {
+        if env_p != "" { cands.push(expand_home(env_p)) }
+    }
+    if configured is .Some(cfg_p) {
+        if cfg_p != "" { cands.push(expand_home(cfg_p)) }
+    }
+    if data_dir != "" {
+        cands.push(std.path.join(data_dir, "models/$DEFAULT_MODEL_FILENAME"))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        cands.push("$home/.cache/mentat/models/$DEFAULT_MODEL_FILENAME")
+    }
+    for i in 0..cands.len() {
+        let p = cands[i]
+        let ok = std.sys.Fs.exists(p) catch { _ => false }
+        if ok { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn path_stem(path: str) -> (str, str) {
+    let parent = std.path.parent(path) catch { _ => "." }
+    let n = path.len()
+    let slash: u64 = 0
+    let found_slash = false
+    for i in 0..n {
+        if path.byte(i) == 47 {
+            slash = i
+            found_slash = true
+        }
+    }
+    let leaf = if found_slash { path[(slash + 1)..n].clone() } else { path.clone() }
+    let dot: u64 = leaf.len()
+    let i = leaf.len()
+    while i > 0 {
+        i -= 1
+        if leaf.byte(i) == 46 {
+            dot = i
+            break
+        }
+    }
+    let stem = if dot > 0 { leaf[0..dot].clone() } else { leaf }
+    (parent, stem)
+}
+
+pub fn sidecar_paths(db_path: str) -> (str, str, str) {
+    let (parent, stem) = path_stem(db_path)
+    (
+        std.path.join(parent, "$stem.vectors.f16"),
+        std.path.join(parent, "$stem.vectors.idx"),
+        std.path.join(parent, "$stem.vectors.json"),
+    )
+}
+
+pub fn db_vector_signature(mut db: bsqlite.Database) -> (i64, i64) needs { std.sys.Fs } fails { VecError } {
+    let rs = db.query("SELECT COUNT(*), COALESCE(MAX(doc_id), 0) FROM doc_vectors") catch {
+        e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+    }
+    if rs.is_empty() { return (0, 0) }
+    let cnt = val_i64(rs.rows[0].vals[0].clone())
+    let max_id = val_i64(rs.rows[0].vals[1].clone())
+    (cnt, max_id)
+}
+
+pub fn encode_f32_to_f16_bytes(vec: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(vec.len() * 2)
+    for i in 0..vec.len() {
+        let bits = std.f32.to_f16(vec[i]).to_bits()
+        out.push_u16_le(bits)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_u16_le_slice(buf: [u8], off: u64) -> u16 {
+    let b0 = buf[off].to_u16()
+    let b1 = buf[off + 1].to_u16()
+    b0 | (b1 << 8)
+}
+
+priv fn read_i64_le_slice(buf: [u8], off: u64) -> i64 {
+    let acc: u64 = 0
+    for k in 0..8 {
+        acc = acc | (buf[off + k].to_u64() << (k * 8))
+    }
+    acc.to_i64()
+}
+
+pub fn rebuild_sidecar(mut db: bsqlite.Database, db_path: str) -> u64 needs { std.sys.Fs } fails { VecError } {
+    let (f16_path, idx_path, meta_path) = sidecar_paths(db_path)
+    let (count, max_doc_id) = db_vector_signature(mut db)?
+    if count <= 0 {
+        std.sys.Fs.remove(f16_path) catch { _ => {} }
+        std.sys.Fs.remove(idx_path) catch { _ => {} }
+        std.sys.Fs.remove(meta_path) catch { _ => {} }
+        return 0
+    }
+    let rs = db.query("SELECT doc_id, chunk_idx, vec FROM doc_vectors ORDER BY doc_id, chunk_idx") catch {
+        e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+    }
+    let f16_bytes = std.bytes.Bytes.with_capacity(rs.len() * VEC_DIM * 2)
+    let idx_bytes = std.bytes.Bytes.with_capacity(rs.len() * 16)
+    let row_count: u64 = 0
+    for r in 0..rs.len() {
+        let doc_id = val_i64(rs.rows[r].vals[0].clone())
+        let chunk_idx = val_i64(rs.rows[r].vals[1].clone())
+        let blob = val_blob(rs.rows[r].vals[2].clone())
+        if blob.len() != VEC_DIM * 2 { continue }
+        f16_bytes.push_bytes(blob.view_of())
+        idx_bytes.push_u64_le(doc_id.to_u64())
+        idx_bytes.push_u64_le(chunk_idx.to_u64())
+        row_count += 1
+    }
+    std.sys.Fs.write_atomic(f16_path, f16_bytes.view_of()) catch { e => fail .Io("$e") }
+    std.sys.Fs.write_atomic(idx_path, idx_bytes.view_of()) catch { e => fail .Io("$e") }
+    let meta = SidecarMeta {
+        count: row_count,
+        max_doc_id: max_doc_id,
+        model: VEC_MODEL_NAME.clone(),
+        dim: VEC_DIM,
+    }
+    let meta_json = std.json.encode(meta)
+    std.sys.Fs.write_atomic(meta_path, std.bytes.of_str(meta_json).view_of()) catch { e => fail .Io("$e") }
+    row_count
+}
+
+priv fn sidecar_is_fresh(
+    f16_path: str,
+    idx_path: str,
+    meta_path: str,
+    count: i64,
+    max_doc_id: i64,
+) -> bool needs { std.sys.Fs } {
+    if count <= 0 { return false }
+    let ok1 = std.sys.Fs.exists(f16_path) catch { _ => false }
+    let ok2 = std.sys.Fs.exists(idx_path) catch { _ => false }
+    let ok3 = std.sys.Fs.exists(meta_path) catch { _ => false }
+    if !ok1 || !ok2 || !ok3 { return false }
+    let raw_meta = std.sys.Fs.read_text(meta_path) catch { _ => return false }
+    let meta: SidecarMeta = std.json.decode(raw_meta) catch { _ => return false }
+    let ucount = count.to_u64()
+    if meta.count != ucount || meta.max_doc_id != max_doc_id || meta.dim != VEC_DIM {
+        return false
+    }
+    let st_f16 = std.sys.Fs.stat(f16_path) catch { _ => return false }
+    let st_idx = std.sys.Fs.stat(idx_path) catch { _ => return false }
+    st_f16.len == ucount * VEC_DIM * 2 && st_idx.len == ucount * 16
+}
+
+@derive(Copy)
+priv struct ScoredChunk {
+    pub sim: f32,
+    pub doc_id: i64,
+    pub chunk_idx: i64,
+}
+
+priv fn insert_top_k(mut top: Vec<ScoredChunk>, item: ScoredChunk, cap: u64) {
+    if top.len() < cap {
+        top.push(item)
+        return
+    }
+    let min_i: u64 = 0
+    let min_s: f32 = top[0].sim
+    for i in 1..top.len() {
+        if top[i].sim < min_s {
+            min_s = top[i].sim
+            min_i = i
+        }
+    }
+    if item.sim > min_s {
+        top[min_i] = item
+    }
+}
+
+priv fn score_sidecar_bytes(
+    f16_buf: [u8],
+    idx_buf: [u8],
+    total_rows: u64,
+    q_vec: [f32],
+    has_filter: bool,
+    allowed: Set<i64>,
+    min_sim: f32,
+    top_k: u64,
+) -> Vec<ScoredChunk> needs { blas.Blas } fails { VecError } {
+    let block_cap: u64 = 4096
+    let mat: Vec<f32> = Vec.filled(block_cap * VEC_DIM, 0.0)
+    let scores: Vec<f32> = Vec.filled(block_cap, 0.0)
+    let block_doc_ids: Vec<i64> = Vec.filled(block_cap, 0)
+    let block_chunk_idxs: Vec<i64> = Vec.filled(block_cap, 0)
+    let top: Vec<ScoredChunk> = Vec.with_capacity(top_k)
+
+    let filled: u64 = 0
+    let row_stride = VEC_DIM * 2
+
+    for r in 0..total_rows {
+        let idx_off = r * 16
+        let doc_id = read_i64_le_slice(idx_buf, idx_off)
+        if has_filter && !allowed.contains(doc_id) { continue }
+        let chunk_idx = read_i64_le_slice(idx_buf, idx_off + 8)
+        let f16_off = r * row_stride
+        let dst_off = filled * VEC_DIM
+        for d in 0..VEC_DIM {
+            mat[dst_off + d] = std.f16.from_bits(read_u16_le_slice(f16_buf, f16_off + d * 2)).to_f32()
+        }
+        block_doc_ids[filled] = doc_id
+        block_chunk_idxs[filled] = chunk_idx
+        filled += 1
+
+        if filled == block_cap {
+            blas.Blas.sgemv(
+                .NoTrans,
+                filled,
+                VEC_DIM,
+                1.0,
+                mat.view_of(),
+                VEC_DIM,
+                q_vec,
+                1,
+                0.0,
+                mut scores,
+                1,
+            ) catch { e => fail .Blas("$e") }
+            for i in 0..filled {
+                let s = scores[i]
+                if s >= min_sim {
+                    insert_top_k(mut top, ScoredChunk { sim: s, doc_id: block_doc_ids[i], chunk_idx: block_chunk_idxs[i] }, top_k)
+                }
+            }
+            filled = 0
+        }
+    }
+
+    if filled > 0 {
+        blas.Blas.sgemv(
+            .NoTrans,
+            filled,
+            VEC_DIM,
+            1.0,
+            mat.view_of(),
+            VEC_DIM,
+            q_vec,
+            1,
+            0.0,
+            mut scores,
+            1,
+        ) catch { e => fail .Blas("$e") }
+        for i in 0..filled {
+            let s = scores[i]
+            if s >= min_sim {
+                insert_top_k(mut top, ScoredChunk { sim: s, doc_id: block_doc_ids[i], chunk_idx: block_chunk_idxs[i] }, top_k)
+            }
+        }
+    }
+
+    top.sort_by { a, b =>
+        if a.sim > b.sim { .Less } else if a.sim < b.sim { .Greater } else { .Equal }
+    }
+    top
+}
+
+pub fn vector_search_with_qvec(
+    mut db: bsqlite.Database,
+    db_path: str,
+    q_vec: [f32],
+    sources: [str],
+    limit: u64 = 40,
+    min_sim: f32 = 0.35,
+) -> Vec<VectorHit> needs { std.sys.Fs, blas.Blas } fails { VecError } {
+    let (count, max_doc_id) = db_vector_signature(mut db)?
+    if count <= 0 { return [] }
+
+    let has_filter = sources.len() > 0
+    let allowed: Set<i64> = Set.new()
+    if has_filter {
+        let marks: Vec<str> = []
+        let params: Vec<bsqlite.OwnedVal> = []
+        for i in 0..sources.len() {
+            marks.push("?")
+            params.push(text_val(sources[i]))
+        }
+        let in_clause = std.text.join(marks, ",")
+        let sql = "SELECT id FROM docs WHERE source IN ($in_clause)"
+        let rs = db.query_params(sql, params.view_of()) catch {
+            e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+        }
+        for r in 0..rs.len() {
+            allowed.insert(val_i64(rs.rows[r].vals[0].clone()))
+        }
+        if allowed.len() == 0 { return [] }
+    }
+
+    let top_k = if limit * 4 > 160 { limit * 4 } else { 160 }
+    let (f16_path, idx_path, meta_path) = sidecar_paths(db_path)
+    let ranked: Vec<ScoredChunk> = []
+
+    if sidecar_is_fresh(f16_path, idx_path, meta_path, count, max_doc_id) {
+        let f16_map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(f16_path)) catch { e => fail .Io("$e") }
+        defer { f16_map.close() catch { _ => {} } }
+        let idx_map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(idx_path)) catch { e => fail .Io("$e") }
+        defer { idx_map.close() catch { _ => {} } }
+        ranked = score_sidecar_bytes(
+            f16_map.view_of(),
+            idx_map.view_of(),
+            count.to_u64(),
+            q_vec,
+            has_filter,
+            allowed,
+            min_sim,
+            top_k,
+        )?
+    } else {
+        let rs = db.query("SELECT doc_id, chunk_idx, vec FROM doc_vectors ORDER BY doc_id, chunk_idx") catch {
+            e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+        }
+        let f16_buf = std.bytes.Bytes.with_capacity(rs.len() * VEC_DIM * 2)
+        let idx_buf = std.bytes.Bytes.with_capacity(rs.len() * 16)
+        let valid: u64 = 0
+        for r in 0..rs.len() {
+            let doc_id = val_i64(rs.rows[r].vals[0].clone())
+            let chunk_idx = val_i64(rs.rows[r].vals[1].clone())
+            let blob = val_blob(rs.rows[r].vals[2].clone())
+            if blob.len() != VEC_DIM * 2 { continue }
+            f16_buf.push_bytes(blob.view_of())
+            idx_buf.push_u64_le(doc_id.to_u64())
+            idx_buf.push_u64_le(chunk_idx.to_u64())
+            valid += 1
+        }
+        ranked = score_sidecar_bytes(
+            f16_buf.view_of(),
+            idx_buf.view_of(),
+            valid,
+            q_vec,
+            has_filter,
+            allowed,
+            min_sim,
+            top_k,
+        )?
+    }
+
+    if ranked.is_empty() { return [] }
+
+    let best_sim: Map<i64, f32> = Map.new()
+    let best_chunk: Map<i64, i64> = Map.new()
+    let ordered_ids: Vec<i64> = []
+    for i in 0..ranked.len() {
+        let sc = ranked[i]
+        if !best_sim.contains(sc.doc_id) {
+            best_sim.insert(sc.doc_id, sc.sim)
+            best_chunk.insert(sc.doc_id, sc.chunk_idx)
+            ordered_ids.push(sc.doc_id)
+            if ordered_ids.len() >= limit { break }
+        }
+    }
+
+    let marks: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    for i in 0..ordered_ids.len() {
+        marks.push("?")
+        params.push(int_val(ordered_ids[i]))
+    }
+    let in_clause = std.text.join(marks, ",")
+    let sql = "SELECT id, source, source_id, title, url, updated_at, text FROM docs WHERE id IN ($in_clause)"
+    let rows = db.query_params(sql, params.view_of()) catch {
+        e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+    }
+    let by_id: Map<i64, u64> = Map.new()
+    for r in 0..rows.len() {
+        by_id.insert(val_i64(rows.rows[r].vals[0].clone()), r)
+    }
+
+    let out: Vec<VectorHit> = Vec.with_capacity(ordered_ids.len())
+    for i in 0..ordered_ids.len() {
+        let did = ordered_ids[i]
+        let .Some(r_idx) = by_id.lookup(did) else { continue }
+        let row = rows.rows[r_idx]
+        let source = val_str(row.vals[1].clone())
+        let source_id = val_str(row.vals[2].clone())
+        let title = val_str(row.vals[3].clone())
+        let url = val_str(row.vals[4].clone())
+        let updated_at = val_str(row.vals[5].clone())
+        let text = val_str(row.vals[6].clone())
+        let sim = best_sim.lookup(did) ?? 0.0
+        let cidx = best_chunk.lookup(did) ?? 0
+        let snip = chunk_snippet(source, title, text, cidx, 380)
+        out.push(VectorHit {
+            doc_id: did,
+            source: move source,
+            source_id: move source_id,
+            title: move title,
+            url: move url,
+            updated_at: move updated_at,
+            text: move text,
+            snippet: move snip,
+            vector_sim: sim.to_f64(),
+        })
+    }
+    out
+}
+
+pub fn vector_search_with_model(
+    mut db: bsqlite.Database,
+    db_path: str,
+    model: BertModel,
+    query_text: str,
+    sources: [str],
+    limit: u64 = 40,
+    min_sim: f32 = 0.35,
+) -> Vec<VectorHit> needs { std.sys.Fs, blas.Blas } fails { VecError } {
+    let q_clean = query_text.trim()
+    let q_input = "$QUERY_PREFIX$q_clean"
+    let q_vec = model.embed(q_input) catch { e => fail .Bert(e) }
+    vector_search_with_qvec(mut db, db_path, q_vec.view_of(), sources, limit, min_sim)?
+}
+
+pub fn load_bert_vec(path: str) -> BertModel needs { std.sys.Fs } fails { VecError } {
+    BertModel.load(path) catch { e => fail .Bert(e) }
+}
+
+pub fn embed_missing(
+    mut db: bsqlite.Database,
+    db_path: str,
+    model_path: Option<str>,
+    limit: i64 = 400,
+    sources: [str] = [],
+    progress: bool = false,
+) -> EmbedReport needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, blas.Blas } fails { VecError } {
+    let parent = std.path.parent(db_path) catch { _ => "." }
+    let .Some(resolved) = resolve_model_path(parent, model_path) else {
+        return EmbedReport {
+            available: false,
+            model: VEC_MODEL_NAME.clone(),
+            embedded_docs: 0,
+            embedded_chunks: 0,
+            covered_docs: 0,
+            total_docs: 0,
+            total_chunks: 0,
+        }
+    }
+    let model = load_bert_vec(resolved)?
+
+    let where_parts: Vec<str> = ["v.doc_id IS NULL"]
+    let params: Vec<bsqlite.OwnedVal> = []
+    if sources.len() > 0 {
+        let marks: Vec<str> = []
+        for i in 0..sources.len() {
+            marks.push("?")
+            params.push(text_val(sources[i]))
+        }
+        let in_c = std.text.join(marks, ",")
+        where_parts.push("d.source IN ($in_c)")
+    }
+    let limit_sql = if limit > 0 { "LIMIT ?" } else { "" }
+    if limit > 0 {
+        params.push(int_val(limit))
+    }
+    let where_sql = std.text.join(where_parts, " AND ")
+    let sql = """
+        SELECT d.id, d.source, d.title, d.text
+        FROM docs d
+        LEFT JOIN doc_vectors v ON v.doc_id = d.id AND v.chunk_idx = 0
+        WHERE $where_sql
+        ORDER BY
+          CASE
+            WHEN d.source IN ('memory', 'archive', 'codex-summary', 'github-pr', 'pr-history') THEN 0
+            WHEN d.source IN ('notion', 'pr-discussion', 'pr-review', 'pr-inline') THEN 1
+            WHEN d.source IN ('grok-chat', 'claude-chat', 'claude-desktop', 'cursor-chat',
+                              'cursor-cli', 'cursor-desktop', 'codex-chat', 'codex-remote',
+                              'chatgpt', 'claude-intermediate') THEN 2
+            ELSE 3
+          END ASC,
+          d.updated_at DESC,
+          d.id DESC
+        $limit_sql
+    """
+    let rows = db.query_params(sql, params.view_of()) catch {
+        e => fail .Store(.Sqlite(bsqlite.error_text(e)))
+    }
+
+    let embedded_docs: u64 = 0
+    let embedded_chunks: u64 = 0
+    let total_to_embed = rows.len()
+
+    for r in 0..total_to_embed {
+        let doc_id = val_i64(rows.rows[r].vals[0].clone())
+        let source = val_str(rows.rows[r].vals[1].clone())
+        let title = val_str(rows.rows[r].vals[2].clone())
+        let text = val_str(rows.rows[r].vals[3].clone())
+        let digest = content_digest(source, title, text)
+        let chunks = chunk_document(source, title, text)
+        for c_idx in 0..chunks.len() {
+            let vec_f32 = model.embed(chunks[c_idx]) catch { e => fail .Bert(e) }
+            let blob = encode_f32_to_f16_bytes(vec_f32.view_of())
+            let ins_p: Vec<bsqlite.OwnedVal> = [
+                int_val(doc_id),
+                int_val(c_idx.to_i64()),
+                text_val(digest),
+                blob_val(move blob),
+            ]
+            let _ = db.exec_params(
+                "INSERT OR REPLACE INTO doc_vectors(doc_id, chunk_idx, digest, vec) VALUES(?, ?, ?, ?)",
+                ins_p.view_of(),
+            ) catch { e => fail .Store(.Sqlite(bsqlite.error_text(e))) }
+            embedded_chunks += 1
+        }
+        embedded_docs += 1
+        if progress && (embedded_docs % 25 == 0 || embedded_docs == total_to_embed) {
+            std.sys.Stdio.eprintln("  embedded $embedded_docs/$total_to_embed docs ($embedded_chunks chunks)")
+        }
+    }
+
+    let (f16_path, idx_path, meta_path) = sidecar_paths(db_path)
+    let (cnt, max_id) = db_vector_signature(mut db)?
+    let total_chunks = if embedded_chunks > 0 || !sidecar_is_fresh(f16_path, idx_path, meta_path, cnt, max_id) {
+        rebuild_sidecar(mut db, db_path)?.to_i64()
+    } else {
+        cnt
+    }
+    let td_rs = db.query("SELECT COUNT(*) FROM docs") catch { e => fail .Store(.Sqlite(bsqlite.error_text(e))) }
+    let cd_rs = db.query("SELECT COUNT(DISTINCT doc_id) FROM doc_vectors") catch { e => fail .Store(.Sqlite(bsqlite.error_text(e))) }
+    EmbedReport {
+        available: true,
+        model: VEC_MODEL_NAME.clone(),
+        embedded_docs: embedded_docs,
+        embedded_chunks: embedded_chunks,
+        covered_docs: val_i64(cd_rs.rows[0].vals[0].clone()),
+        total_docs: val_i64(td_rs.rows[0].vals[0].clone()),
+        total_chunks: total_chunks,
+    }
+}
+
+pub fn vector_status(
+    mut db: bsqlite.Database,
+    db_path: str,
+    model_path: Option<str>,
+) -> VectorStatus needs { std.sys.Env, std.sys.Fs } fails { VecError } {
+    let parent = std.path.parent(db_path) catch { _ => "." }
+    let resolved = resolve_model_path(parent, model_path)
+    let td_rs = db.query("SELECT COUNT(*) FROM docs") catch { e => fail .Store(.Sqlite(bsqlite.error_text(e))) }
+    let cd_rs = db.query("SELECT COUNT(DISTINCT doc_id) FROM doc_vectors") catch { e => fail .Store(.Sqlite(bsqlite.error_text(e))) }
+    let (chunks, _) = db_vector_signature(mut db)?
+    let (f16_path, _, _) = sidecar_paths(db_path)
+    let sidecar_mb: f64 = if std.sys.Fs.exists(f16_path) catch { _ => false } {
+        let st = std.sys.Fs.stat(f16_path) catch { _ => std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }
+        let mb = st.len.to_f64() / (1024.0 * 1024.0)
+        std.f64.round(mb * 100.0) / 100.0
+    } else {
+        0.0
+    }
+    let avail = resolved.is_some()
+    let mpath = resolved ?? ""
+    VectorStatus {
+        available: avail,
+        model: VEC_MODEL_NAME.clone(),
+        model_path: move mpath,
+        covered_docs: val_i64(cd_rs.rows[0].vals[0].clone()),
+        total_docs: val_i64(td_rs.rows[0].vals[0].clone()),
+        chunks: chunks,
+        sidecar_mb: sidecar_mb,
+    }
+}
+
+test "vectors chunking, f16 sidecar round-trip, and Accelerate sgemv search" {
+    provide { std.sys.Host } {
+        let md = "# Memory\n\nIntro\n\n## OAuth Refresh\nRotating tokens expired on mobile\n\n## Sourdough\nBake at 500F"
+        let spans = split_spans("memory", md)
+        assert spans.len() == 3
+
+        let home = std.sys.Env.var("HOME") ?? ""
+        let mpath = "$home/.cache/mentat/models/$DEFAULT_MODEL_FILENAME"
+        if !std.sys.Fs.exists(mpath)? { return }
+
+        let tmp = std.r#test.TempDir.with_prefix("mentat-vec")?
+        defer { tmp.close() catch { _ => {} } }
+        let db_path = std.path.join(tmp.path(), "recall.sqlite3")
+        let db = open_rw(db_path)?
+        defer { db.close() }
+
+        upsert_doc(mut db, DocInput {
+            owner: "m:1",
+            source: "memory",
+            source_id: "doc-oauth",
+            title: "Mobile OAuth Refresh",
+            body: "Rotating OAuth2 refresh tokens failed on iOS clients because of a 90-second clock skew window.",
+            url: "file:///oauth.md",
+            updated_at: "2026-12-20T12:00:00Z",
+        })?
+        upsert_doc(mut db, DocInput {
+            owner: "m:2",
+            source: "memory",
+            source_id: "doc-bread",
+            title: "Sourdough Recipe",
+            body: "Bake crusty sourdough bread in a preheated Dutch oven at 500 degrees with steam.",
+            url: "file:///bread.md",
+            updated_at: "2026-12-20T12:00:00Z",
+        })?
+
+        provide { blas.cblas.Live } {
+            let rep = embed_missing(mut db, db_path, .Some(mpath.clone()), 10, [], false)?
+            assert rep.available
+            assert rep.embedded_docs == 2
+            assert rep.total_chunks == 2
+
+            let model = BertModel.load(mpath)?
+            let hits = vector_search_with_model(mut db, db_path, model, "why did mobile authentication renewal break", [], 5, 0.35)?
+            assert hits.len() >= 1
+            assert hits[0].source_id == "doc-oauth"
+            assert hits[0].vector_sim > 0.60
+        }
+    }
+}

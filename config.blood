@@ -1,0 +1,263 @@
+namespace mentat
+
+@derive(Show)
+pub enum ConfigError {
+    Io(str),
+    Parse(str),
+}
+
+pub struct MentatConfig {
+    pub data_dir: str,
+    pub db_path: str,
+    pub model_path: Option<str>,
+    pub memory_dirs: Vec<str>,
+    pub github_repos: Vec<str>,
+    pub repos: Map<str, str>,
+    pub jsonl_sources: Map<str, str>,
+    pub index_default_sources: bool,
+}
+
+pub const SAMPLE_CONFIG: str = """
+# Mentat configuration (~/.config/mentat/config.toml)
+# Override path with MENTAT_CONFIG, data directory with MENTAT_DATA_DIR,
+# or GGUF embedding model path with MENTAT_GGUF_MODEL.
+
+# Set to false to skip auto-discovering Claude Code, Codex, Cursor, and Grok transcripts.
+index_default_sources = true
+
+# Additional Markdown directories indexed as non-decaying curated memory:
+memory_dirs = []
+
+# GitHub repositories ("owner/repo") for PR review sync via `mentat index --sync-github`:
+github_repos = []
+
+# Local Git checkouts indexed and verified offline for commit ancestry:
+[repos]
+# myapp = "~/code/myapp"
+
+# Custom JSONL document snapshots (source_name = path):
+[jsonl_sources]
+# notes = "~/exports/notes.jsonl"
+"""
+
+pub fn expand_home(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return std.sys.Env.var("HOME") ?? "~"
+    }
+    if path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            let tail = path[2..path.len()]
+            return "$home/$tail"
+        }
+    }
+    path.clone()
+}
+
+pub fn default_config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("MENTAT_CONFIG") is .Some(p) {
+        if p.trim() != "" { return expand_home(p.trim()) }
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if xdg.trim() != "" { return std.path.join(expand_home(xdg.trim()), "mentat/config.toml") }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        return "$home/.config/mentat/config.toml"
+    }
+    "./mentat.toml"
+}
+
+pub fn default_data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("MENTAT_DATA_DIR") is .Some(p) {
+        if p.trim() != "" { return expand_home(p.trim()) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let mac_support = "$home/Library/Application Support"
+        if std.sys.Fs.exists(mac_support) catch { _ => false } {
+            return "$mac_support/Mentat"
+        }
+        if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+            if xdg.trim() != "" { return std.path.join(expand_home(xdg.trim()), "mentat") }
+        }
+        return "$home/.local/share/mentat"
+    }
+    "./.mentat"
+}
+
+pub fn default_model_install_path(data_dir: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("MENTAT_GGUF_MODEL") is .Some(p) {
+        if p.trim() != "" { return expand_home(p.trim()) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        return "$home/.cache/mentat/models/$DEFAULT_MODEL_FILENAME"
+    }
+    std.path.join(data_dir, "models/$DEFAULT_MODEL_FILENAME")
+}
+
+priv fn default_config() -> MentatConfig needs { std.sys.Env, std.sys.Fs } {
+    let data_dir = default_data_dir()
+    let db_path = if std.sys.Env.var("MENTAT_DB") is .Some(p) {
+        if p.trim() != "" { expand_home(p.trim()) } else { std.path.join(data_dir, "mentat.sqlite3") }
+    } else {
+        std.path.join(data_dir, "mentat.sqlite3")
+    }
+    let model_path: Option<str> = if std.sys.Env.var("MENTAT_GGUF_MODEL") is .Some(mp) {
+        if mp.trim() != "" { .Some(expand_home(mp.trim())) } else { .None }
+    } else {
+        .None
+    }
+    MentatConfig {
+        data_dir: move data_dir,
+        db_path: move db_path,
+        model_path: move model_path,
+        memory_dirs: [],
+        github_repos: [],
+        repos: Map.new(),
+        jsonl_sources: Map.new(),
+        index_default_sources: true,
+    }
+}
+
+priv fn extract_str_array(val: toml.Value, expand: bool) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if val is .Array { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { v } {
+                let t = v.trim()
+                if t != "" {
+                    out.push(if expand { expand_home(t) } else { t })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_str_table(val: toml.Value, expand: bool) -> Map<str, str> needs { std.sys.Env } {
+    let out: Map<str, str> = Map.new()
+    if val is .Table { entries } {
+        for i in 0..entries.len() {
+            let entry = entries[i]
+            if entry.value is .Str { v } {
+                let t = v.trim()
+                if t != "" {
+                    out.insert(entry.key.clone(), if expand { expand_home(t) } else { t })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_config_toml(raw: str) -> MentatConfig needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let cfg = default_config()
+    let parsed = toml.parse(raw) catch { e => fail .Parse("$e") }
+    if parsed is .Table { entries } {
+        for i in 0..entries.len() {
+            let entry = entries[i]
+            let key = entry.key
+            if key == "data_dir" {
+                if entry.value is .Str { v } {
+                    let env_override = std.sys.Env.var("MENTAT_DATA_DIR") ?? ""
+                    if env_override.trim() == "" && v.trim() != "" {
+                        cfg.data_dir = expand_home(v.trim())
+                        let env_db = std.sys.Env.var("MENTAT_DB") ?? ""
+                        if env_db.trim() == "" {
+                            cfg.db_path = std.path.join(cfg.data_dir, "mentat.sqlite3")
+                        }
+                    }
+                }
+            } else if key == "db_path" {
+                if entry.value is .Str { v } {
+                    let env_db = std.sys.Env.var("MENTAT_DB") ?? ""
+                    if env_db.trim() == "" && v.trim() != "" {
+                        cfg.db_path = expand_home(v.trim())
+                    }
+                }
+            } else if key == "model_path" {
+                if entry.value is .Str { v } {
+                    let env_m = std.sys.Env.var("MENTAT_GGUF_MODEL") ?? ""
+                    if env_m.trim() == "" && v.trim() != "" {
+                        cfg.model_path = .Some(expand_home(v.trim()))
+                    }
+                }
+            } else if key == "index_default_sources" {
+                if entry.value is .Bool { v } {
+                    cfg.index_default_sources = v
+                }
+            } else if key == "memory_dirs" {
+                cfg.memory_dirs = extract_str_array(entry.value, true)
+            } else if key == "github_repos" {
+                cfg.github_repos = extract_str_array(entry.value, false)
+            } else if key == "repos" {
+                cfg.repos = extract_str_table(entry.value, true)
+            } else if key == "jsonl_sources" {
+                cfg.jsonl_sources = extract_str_table(entry.value, true)
+            }
+        }
+    }
+    cfg
+}
+
+pub fn load_config(explicit_path: Option<str> = .None) -> MentatConfig needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let path = if explicit_path is .Some(p) {
+        expand_home(p)
+    } else {
+        default_config_path()
+    }
+    let exists = std.sys.Fs.exists(path) catch { e => fail .Io("$e") }
+    if !exists {
+        if explicit_path.is_some() {
+            fail .Io("config file not found: $path")
+        }
+        return default_config()
+    }
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail .Io("failed to read config file: $path") }
+    parse_config_toml(raw)?
+}
+
+pub fn init_config(path: str, force: bool = false) -> bool needs { std.sys.Fs } fails { ConfigError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail .Io("$e") }
+    if exists && !force {
+        return false
+    }
+    let parent = std.path.parent(path) catch { _ => "." }
+    if parent != "" && parent != "." {
+        std.sys.Fs.make_dir_all(parent) catch { e => fail .Io("$e") }
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(SAMPLE_CONFIG).view_of()) catch { e => fail .Io("$e") }
+    true
+}
+
+test "config parses TOML tables, arrays, booleans, and writes sample config" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mentat-cfg")?
+        defer { tmp.close() catch { _ => {} } }
+        let cfg_path = std.path.join(tmp.path(), "config.toml")
+
+        let created = init_config(cfg_path, false)?
+        assert created
+        let created_again = init_config(cfg_path, false)?
+        assert !created_again
+
+        let raw = """
+index_default_sources = false
+memory_dirs = ["~/notes/design", "/tmp/extra-mem"]
+github_repos = ["octocat/hello-world"]
+
+[repos]
+demo = "/tmp/demo-repo"
+
+[jsonl_sources]
+archive = "/tmp/archive.jsonl"
+"""
+        std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str(raw).view_of())?
+        let cfg = load_config(.Some(cfg_path))?
+        assert !cfg.index_default_sources
+        assert cfg.memory_dirs.len() == 2
+        assert cfg.memory_dirs[1] == "/tmp/extra-mem"
+        assert cfg.github_repos.len() == 1
+        assert cfg.github_repos[0] == "octocat/hello-world"
+        assert (cfg.repos.lookup("demo") ?? "") == "/tmp/demo-repo"
+        assert (cfg.jsonl_sources.lookup("archive") ?? "") == "/tmp/archive.jsonl"
+    }
+}

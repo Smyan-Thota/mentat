@@ -1,0 +1,438 @@
+namespace mentat
+
+priv fn usage_text() -> str {
+    """
+mentat $MENTAT_VERSION — zero-daemon local flight recorder and verified memory across coding agents
+
+Usage:
+  mentat init                        [--config PATH] [--force]
+  mentat model download              [--model PATH] [--force]
+  mentat model status                [--config PATH] [--model PATH] [--json]
+  mentat index                       [--config PATH] [--db PATH] [--repo NAME=PATH]... [--memory DIR]... [--sync-github] [--no-default-sources] [--json]
+  mentat embed                       [--config PATH] [--db PATH] [--model PATH] [--limit N] [--source SRC]... [--json]
+  mentat search <query>              [--config PATH] [--db PATH] [--model PATH] [--source SRC]... [--limit N] [--no-vectors] [--json]
+  mentat check  <query>              [--config PATH] [--db PATH] [--model PATH] [--source SRC]... [--limit N] [--no-vectors] [--json]
+  mentat retrospective               [--config PATH] [--db PATH] [--model PATH] [--days N] [--limit N] [--no-vectors] [--json]
+  mentat status                      [--config PATH] [--db PATH] [--model PATH] [--json]
+  mentat mcp                         [--config PATH] [--db PATH] [--model PATH]
+  mentat bench  <query>              [--config PATH] [--db PATH] [--model PATH] [--limit N]
+  mentat --version
+"""
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) catch { _ => {} }
+}
+
+priv fn print_search_results(results: [SearchResult], used_vectors: bool, exact_found: bool) needs { std.sys.Stdio } {
+    let mode = if used_vectors { "hybrid (FTS5 + BERT GGUF)" } else { "lexical (FTS5)" }
+    let exact_str = if exact_found { "exact" } else { "relaxed/semantic" }
+    write_stdout("Mode: $mode | Match: $exact_str | Hits: ${results.len()}\n\n")
+    for i in 0..results.len() {
+        let r = results[i]
+        let rank = i + 1
+        write_stdout("[$rank] (${r.source}) ${r.title}  [${r.updated_at}]\n")
+        write_stdout("    ${r.url}\n")
+        write_stdout("    ${r.snippet}\n")
+        if !r.selected_by.is_empty() {
+            let sel = std.text.join(r.selected_by, ", ")
+            write_stdout("    selected_by: $sel\n")
+        }
+        if r.git_ancestry is .Some(anc) {
+            write_stdout("    git_ancestry: $anc\n")
+        }
+        write_stdout("\n")
+    }
+}
+
+priv fn print_retrospective(rep: RetrospectiveReport) needs { std.sys.Stdio } {
+    write_stdout("PR Retrospective (last ${rep.days} days since ${rep.cutoff_utc}) — ${rep.review_count} review items\n\n")
+    if rep.items.is_empty() {
+        write_stdout("No PR review records found in this window. Run `mentat index --sync-github` to import GitHub PR reviews.\n")
+        return
+    }
+    for i in 0..rep.items.len() {
+        let item = rep.items[i]
+        let idx = i + 1
+        write_stdout("[$idx] (${item.source}) ${item.title}  [${item.updated_at}]\n")
+        write_stdout("    ${item.url}\n")
+        write_stdout("    ${item.excerpt}\n")
+        if !item.related_sessions.is_empty() {
+            write_stdout("    Related agent sessions:\n")
+            for j in 0..item.related_sessions.len() {
+                let s = item.related_sessions[j]
+                write_stdout("      - (${s.source}) ${s.title} [${s.updated_at}] ${s.url}\n")
+            }
+        }
+        write_stdout("\n")
+    }
+}
+
+priv fn load_optional_model(db_path: str, model_path: Option<str>, use_vectors: bool) -> Option<BertModel> needs { std.sys.Env, std.sys.Fs } {
+    if !use_vectors { return .None }
+    let parent = std.path.parent(db_path) catch { _ => "." }
+    if resolve_model_path(parent, model_path) is .Some(resolved) {
+        let loaded = try load_bert_vec(resolved)
+        if loaded is .Ok(m) { .Some(move m) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, blas.Blas } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        write_stdout(usage_text())
+        return 0u8
+    }
+    let cmd = args[0]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        write_stdout(usage_text())
+        return 0u8
+    }
+    if cmd == "-V" || cmd == "--version" || cmd == "version" {
+        write_stdout("mentat $MENTAT_VERSION\n")
+        return 0u8
+    }
+
+    let config_path: Option<str> = .None
+    let db_override: Option<str> = .None
+    let model_override: Option<str> = .None
+    let sources: Vec<str> = []
+    let cli_repos: Vec<str> = []
+    let cli_mem_dirs: Vec<str> = []
+    let pos_words: Vec<str> = []
+    let limit: u64 = 8
+    let limit_set = false
+    let days: u64 = 14
+    let use_vectors = true
+    let as_json = false
+    let force = false
+    let no_default_sources = false
+    let sync_github = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--config" && i + 1 < args.len() {
+            config_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--db" && i + 1 < args.len() {
+            db_override = .Some(expand_home(args[i + 1]))
+            i += 2
+        } else if a == "--model" && i + 1 < args.len() {
+            model_override = .Some(expand_home(args[i + 1]))
+            i += 2
+        } else if (a == "--source" || a == "-s") && i + 1 < args.len() {
+            sources.push(args[i + 1].clone())
+            i += 2
+        } else if a == "--repo" && i + 1 < args.len() {
+            cli_repos.push(args[i + 1].clone())
+            i += 2
+        } else if a == "--memory" && i + 1 < args.len() {
+            cli_mem_dirs.push(expand_home(args[i + 1]))
+            i += 2
+        } else if (a == "--limit" || a == "-n") && i + 1 < args.len() {
+            let parsed = std.num.parse_u64(args[i + 1]) catch { _ => 8 }
+            limit = if parsed > 0 { parsed } else { 8 }
+            limit_set = true
+            i += 2
+        } else if a == "--days" && i + 1 < args.len() {
+            let parsed = std.num.parse_u64(args[i + 1]) catch { _ => 14 }
+            days = if parsed > 0 { parsed } else { 14 }
+            i += 2
+        } else if a == "--no-vectors" {
+            use_vectors = false
+            i += 1
+        } else if a == "--json" {
+            as_json = true
+            i += 1
+        } else if a == "--force" {
+            force = true
+            i += 1
+        } else if a == "--no-default-sources" {
+            no_default_sources = true
+            i += 1
+        } else if a == "--sync-github" {
+            sync_github = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            write_stdout(usage_text())
+            return 0u8
+        } else {
+            pos_words.push(a.clone())
+            i += 1
+        }
+    }
+
+    if cmd == "init" {
+        let target = if config_path is .Some(p) { expand_home(p) } else { default_config_path() }
+        let created = init_config(target, force) catch { e => {
+            std.sys.Stdio.eprintln("init failed: $e")
+            return 1u8
+        } }
+        if created {
+            write_stdout("Created Mentat config at $target\n")
+        } else {
+            write_stdout("Config already exists at $target (pass --force to overwrite)\n")
+        }
+        return 0u8
+    }
+
+    let cfg = load_config(config_path) catch { e => {
+        std.sys.Stdio.eprintln("config error: $e")
+        return 1u8
+    } }
+    let db_path = db_override ?? cfg.db_path
+    let model_path = if model_override.is_some() { model_override } else { cfg.model_path }
+
+    if cmd == "model" {
+        let sub = if pos_words.len() > 0 { pos_words[0] } else { "status" }
+        if sub == "download" {
+            let dest = model_path ?? default_model_install_path(cfg.data_dir)
+            let installed = download_default_model(dest, force) catch { e => {
+                std.sys.Stdio.eprintln("model download failed: $e")
+                return 1u8
+            } }
+            write_stdout("Verified $DEFAULT_MODEL_FILENAME (SHA-256 OK) at $installed\n")
+            return 0u8
+        }
+        if sub == "status" {
+            let resolved = resolve_model_path(cfg.data_dir, model_path)
+            if as_json {
+                let avail = resolved.is_some()
+                let mp = resolved ?? ""
+                write_stdout("{\"available\":$avail,\"model\":\"$VEC_MODEL_NAME\",\"path\":\"$mp\"}\n")
+            } else if resolved is .Some(mp) {
+                write_stdout("Model available: $VEC_MODEL_NAME at $mp\n")
+            } else {
+                write_stdout("Model not installed. Run `mentat model download` to fetch $DEFAULT_MODEL_FILENAME.\n")
+            }
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("unknown model subcommand: $sub (expected download or status)")
+        return 2u8
+    }
+
+    if cmd == "mcp" {
+        serve_mcp_stdio(db_path, model_path) catch { e => {
+            std.sys.Stdio.eprintln("mcp error: $e")
+            return 1u8
+        } }
+        return 0u8
+    }
+
+    if cmd == "index" {
+        let db = open_rw(db_path) catch { e => {
+            std.sys.Stdio.eprintln("open db failed: $e")
+            return 1u8
+        } }
+        defer { db.close() }
+
+        let all_mem: Vec<str> = []
+        for k in 0..cfg.memory_dirs.len() { all_mem.push(cfg.memory_dirs[k].clone()) }
+        for k in 0..cli_mem_dirs.len() { all_mem.push(cli_mem_dirs[k].clone()) }
+
+        let all_repos: Vec<str> = []
+        let rkeys = cfg.repos.keys_view()
+        for k in 0..rkeys.len() {
+            let rname = rkeys[k]
+            if cfg.repos.lookup(rname) is .Some(rpath) {
+                all_repos.push("$rname=$rpath")
+            }
+        }
+        for k in 0..cli_repos.len() { all_repos.push(cli_repos[k].clone()) }
+
+        let opts = IndexOptions {
+            memory_dirs: move all_mem,
+            repo_specs: move all_repos,
+            jsonl_sources: cfg.jsonl_sources,
+            github_repos: cfg.github_repos,
+            include_defaults: cfg.index_default_sources && !no_default_sources,
+            sync_github: sync_github,
+        }
+        let summary = index_all(mut db, opts) catch { e => {
+            std.sys.Stdio.eprintln("index failed: $e")
+            return 1u8
+        } }
+        if as_json {
+            write_stdout("${std.json.encode(summary)}\n")
+        } else {
+            let gh_part = if sync_github { ", ${summary.github_items_synced} GitHub PR items" } else { "" }
+            write_stdout("Indexed ${summary.files_indexed} files (${summary.files_skipped} unchanged), ${summary.repos_indexed} git repos$gh_part -> ${summary.total_docs} total docs.\n")
+        }
+        return 0u8
+    }
+
+    if cmd == "embed" {
+        let db = open_rw(db_path) catch { e => {
+            std.sys.Stdio.eprintln("open db failed: $e")
+            return 1u8
+        } }
+        defer { db.close() }
+        let embed_limit: i64 = if limit_set { limit.to_i64() } else { 400 }
+        let rep = embed_missing(mut db, db_path, model_path, embed_limit, sources.view_of(), !as_json) catch { e => {
+            std.sys.Stdio.eprintln("embed failed: $e")
+            return 1u8
+        } }
+        if !rep.available {
+            std.sys.Stdio.eprintln("Embedding model not found. Run `mentat model download` first.")
+            return 1u8
+        }
+        if as_json {
+            write_stdout("${std.json.encode(rep)}\n")
+        } else {
+            write_stdout("Embedded ${rep.embedded_docs} docs (${rep.embedded_chunks} chunks). Coverage: ${rep.covered_docs}/${rep.total_docs} docs (${rep.total_chunks} chunks).\n")
+        }
+        return 0u8
+    }
+
+    if cmd == "status" {
+        let db = open_ro(db_path) catch { e => {
+            std.sys.Stdio.eprintln("open db failed: $e")
+            return 1u8
+        } }
+        defer { db.close() }
+        let st = build_status(mut db, db_path, model_path) catch { e => {
+            std.sys.Stdio.eprintln("status failed: $e")
+            return 1u8
+        } }
+        if as_json {
+            write_stdout("${std.json.encode(st)}\n")
+        } else {
+            write_stdout("Database: ${st.db_path}\nTotal docs: ${st.total_docs}\n")
+            for r in 0..st.sources.len() {
+                let sc = st.sources[r]
+                write_stdout("  ${sc.source}: ${sc.count}\n")
+            }
+            let v = st.vectors
+            write_stdout("Vectors: model=${v.model} available=${v.available} covered=${v.covered_docs}/${v.total_docs} chunks=${v.chunks} sidecar=${v.sidecar_mb} MB\n")
+        }
+        return 0u8
+    }
+
+    if cmd == "retrospective" {
+        let db = open_ro(db_path) catch { e => {
+            std.sys.Stdio.eprintln("open db failed: $e")
+            return 1u8
+        } }
+        defer { db.close() }
+        let retro_limit = if limit_set { limit } else { 10 }
+        let model = load_optional_model(db_path, model_path, use_vectors)
+        let rep = build_retrospective(mut db, db_path, days, retro_limit, model) catch { e => {
+            std.sys.Stdio.eprintln("retrospective failed: $e")
+            return 1u8
+        } }
+        if as_json {
+            write_stdout("${std.json.encode(rep)}\n")
+        } else {
+            print_retrospective(rep)
+        }
+        return 0u8
+    }
+
+    let query = std.text.join(pos_words, " ").trim()
+    if query == "" {
+        std.sys.Stdio.eprintln("error: supply a query string")
+        return 2u8
+    }
+
+    let db = open_ro(db_path) catch { e => {
+        std.sys.Stdio.eprintln("open db failed: $e")
+        return 1u8
+    } }
+    defer { db.close() }
+
+    if cmd == "bench" {
+        let t_total = std.time.Timer.start()
+        let parent = std.path.parent(db_path) catch { _ => "." }
+        let .Some(resolved) = resolve_model_path(parent, model_path) else {
+            std.sys.Stdio.eprintln("bench error: GGUF model not found. Run `mentat model download` first.")
+            return 1u8
+        }
+        let t_load = std.time.Timer.start()
+        let model = load_bert_vec(resolved) catch { e => {
+            std.sys.Stdio.eprintln("model load failed: $e")
+            return 1u8
+        } }
+        let load_ms = t_load.elapsed_ms()
+
+        let t_emb = std.time.Timer.start()
+        let _ = model.embed("$QUERY_PREFIX$query") catch { e => {
+            std.sys.Stdio.eprintln("embed failed: $e")
+            return 1u8
+        } }
+        let emb_ms = t_emb.elapsed_ms()
+
+        let t_vec = std.time.Timer.start()
+        let vhits = vector_search_with_model(mut db, db_path, model, query, sources.view_of(), limit, 0.35) catch { e => {
+            std.sys.Stdio.eprintln("vector search failed: $e")
+            return 1u8
+        } }
+        let vec_ms = t_vec.elapsed_ms()
+
+        let t_hyb = std.time.Timer.start()
+        let resp = hybrid_search_with_model(mut db, db_path, query, sources.view_of(), limit, .Some(model)) catch { e => {
+            std.sys.Stdio.eprintln("hybrid search failed: $e")
+            return 1u8
+        } }
+        let hyb_ms = t_hyb.elapsed_ms()
+        let total_ms = t_total.elapsed_ms()
+
+        let out = """
+=== mentat $MENTAT_VERSION benchmark ===
+Query:          $query
+Model load:     ${load_ms} ms (209 MB GGUF mmap + f16->f32 unpack)
+Query embed:    ${emb_ms} ms (12-layer BERT-base via Accelerate sgemm)
+Vector search:  ${vec_ms} ms (embed + mmap .vectors.f16 + Accelerate sgemv -> ${vhits.len()} hits)
+Full hybrid:    ${hyb_ms} ms (4-way RRF: FTS5 BM25 + BERT + memory + MMR -> ${resp.results.len()} hits)
+Cold total:     ${total_ms} ms
+"""
+        write_stdout("$out\n")
+        if resp.results.len() > 0 {
+            let top = resp.results[0]
+            write_stdout("Top #1: (${top.source}) ${top.title}\n")
+        }
+        return 0u8
+    }
+
+    let model = load_optional_model(db_path, model_path, use_vectors)
+
+    if cmd == "search" {
+        let resp = hybrid_search_with_model(mut db, db_path, query, sources.view_of(), limit, model) catch { e => {
+            std.sys.Stdio.eprintln("search failed: $e")
+            return 1u8
+        } }
+        if as_json {
+            write_stdout("${std.json.encode(resp)}\n")
+        } else {
+            print_search_results(resp.results.view_of(), resp.used_vectors, resp.exact_found)
+        }
+        return 0u8
+    }
+
+    if cmd == "check" {
+        let rep = check_evidence_with_model(mut db, db_path, query, sources.view_of(), limit, model) catch { e => {
+            std.sys.Stdio.eprintln("check failed: $e")
+            return 1u8
+        } }
+        if as_json {
+            write_stdout("${std.json.encode(rep)}\n")
+        } else {
+            write_stdout("${rep.match_desc}\n")
+            print_search_results(rep.results.view_of(), rep.used_vectors, true)
+        }
+        return 0u8
+    }
+
+    std.sys.Stdio.eprintln("unknown command: $cmd")
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { blas.cblas.Live } {
+            run_cli()
+        }
+    }
+}

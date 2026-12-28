@@ -1,0 +1,270 @@
+namespace mentat
+
+@derive(Show)
+pub enum StoreError {
+    Sqlite(str),
+    Io(str),
+    RefusedSymlink(str),
+    InvalidArg(str),
+}
+
+pub struct DocInput {
+    pub owner: str,
+    pub source: str,
+    pub source_id: str,
+    pub title: str,
+    pub body: str,
+    pub url: str,
+    pub updated_at: str,
+}
+
+pub const SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS repositories(
+  source TEXT PRIMARY KEY,
+  path TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS inventory(
+  owner TEXT PRIMARY KEY,
+  stamp TEXT
+);
+CREATE TABLE IF NOT EXISTS docs(
+  id INTEGER PRIMARY KEY,
+  owner TEXT NOT NULL,
+  source TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  text TEXT NOT NULL,
+  url TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(source, source_id)
+);
+CREATE INDEX IF NOT EXISTS docs_owner ON docs(owner);
+CREATE INDEX IF NOT EXISTS docs_source_updated ON docs(source, updated_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS hits USING fts5(
+  title,
+  text,
+  content='docs',
+  content_rowid='id',
+  tokenize='porter unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS docs_insert AFTER INSERT ON docs BEGIN
+  INSERT INTO hits(rowid, title, text) VALUES(new.id, new.title, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS docs_delete AFTER DELETE ON docs BEGIN
+  INSERT INTO hits(hits, rowid, title, text) VALUES('delete', old.id, old.title, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS docs_update AFTER UPDATE ON docs BEGIN
+  INSERT INTO hits(hits, rowid, title, text) VALUES('delete', old.id, old.title, old.text);
+  INSERT INTO hits(rowid, title, text) VALUES(new.id, new.title, new.text);
+END;
+
+CREATE TABLE IF NOT EXISTS doc_vectors(
+  doc_id INTEGER NOT NULL,
+  chunk_idx INTEGER NOT NULL,
+  digest TEXT NOT NULL,
+  vec BLOB NOT NULL,
+  PRIMARY KEY (doc_id, chunk_idx)
+);
+CREATE TRIGGER IF NOT EXISTS docs_vec_delete AFTER DELETE ON docs BEGIN
+  DELETE FROM doc_vectors WHERE doc_id = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS docs_vec_update AFTER UPDATE OF title, text ON docs BEGIN
+  DELETE FROM doc_vectors WHERE doc_id = old.id;
+END;
+"""
+
+pub fn text_val(s: str) -> bsqlite.OwnedVal {
+    .Text(std.bytes.of_str(s))
+}
+
+pub fn int_val(n: i64) -> bsqlite.OwnedVal {
+    .Int(n)
+}
+
+pub fn blob_val(move b: Vec<u8>) -> bsqlite.OwnedVal {
+    .Blob(move b)
+}
+
+pub fn val_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(bytes) => std.text.from_utf8_slice(bytes.view_of()) catch { _ => "" },
+        .Int(n) => "$n",
+        .Real(f) => "$f",
+        _ => "",
+    }
+}
+
+pub fn val_i64(v: bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(n) => n,
+        .Real(f) => f.to_i64(),
+        .Text(bytes) => {
+            let s = std.text.from_utf8_slice(bytes.view_of()) catch { _ => return 0 }
+            std.num.parse_i64(s) catch { _ => 0 }
+        }
+        _ => 0,
+    }
+}
+
+pub fn val_blob(v: bsqlite.OwnedVal) -> Vec<u8> {
+    match v {
+        .Blob(bytes) => bytes.clone(),
+        .Text(bytes) => bytes.clone(),
+        _ => [],
+    }
+}
+
+pub fn format_utc_seconds(secs: i64) -> str {
+    let ts = std.time.Timestamp { ns: secs * 1000000000 }
+    let dt = std.time.at_offset(ts, 0)
+    let raw = std.time.format_datetime_utc(dt)
+    if raw.len() >= 19 {
+        let base = raw[0..19]
+        return "${base}Z"
+    }
+    raw
+}
+
+pub fn normalize_timestamp_str(value: str) -> str {
+    let s = value.trim()
+    if s == "" {
+        return "1970-01-01T00:00:00Z"
+    }
+    let ts = std.time.parse_rfc3339(s) catch {
+        _ => {
+            let with_z = "${s}Z"
+            std.time.parse_rfc3339(with_z) catch {
+                _ => return s.clone()
+            }
+        }
+    }
+    format_utc_seconds(ts.ns / 1000000000)
+}
+
+pub fn parse_timestamp_seconds(value: str) -> Option<i64> {
+    let s = value.trim()
+    if s == "" { return .None }
+    let ts = std.time.parse_rfc3339(s) catch {
+        _ => {
+            let with_z = "${s}Z"
+            std.time.parse_rfc3339(with_z) catch { _ => return .None }
+        }
+    }
+    .Some(ts.ns / 1000000000)
+}
+
+priv fn refuse_if_symlink(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail .Io("$e") }
+    if !exists { return }
+    let st = std.sys.Fs.lstat(path) catch { e => fail .Io("$e") }
+    if st.kind == .Symlink {
+        fail .RefusedSymlink("refusing symlinked database path: $path")
+    }
+}
+
+pub fn open_ro(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    refuse_if_symlink(path)?
+    let db = bsqlite.Database.open(path) catch { e => fail .Sqlite(bsqlite.error_text(e)) }
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db
+}
+
+pub fn open_rw(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    refuse_if_symlink(path)?
+    let parent = std.path.parent(path) catch { _ => "" }
+    if parent != "" && parent != "." {
+        std.sys.Fs.make_dir_all(parent) catch { e => fail .Io("$e") }
+    }
+    let db = bsqlite.Database.open_rw(path) catch { e => fail .Sqlite(bsqlite.error_text(e)) }
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.exec("PRAGMA journal_mode=WAL") catch { e => {
+        db.close()
+        fail .Sqlite(bsqlite.error_text(e))
+    } }
+    db.exec(SCHEMA_SQL) catch { e => {
+        db.close()
+        fail .Sqlite(bsqlite.error_text(e))
+    } }
+    db
+}
+
+pub fn upsert_doc(mut db: bsqlite.Database, doc: DocInput) needs { std.sys.Fs } fails { StoreError } {
+    let clean_title = redact(doc.title)
+    let clean_body = redact(doc.body)
+    if clean_title == "" && clean_body == "" { return }
+    let clean_url = redact(doc.url)
+    let ts = normalize_timestamp_str(doc.updated_at)
+    let sql = """
+        INSERT INTO docs(owner, source, source_id, title, text, url, updated_at)
+        VALUES(?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(source, source_id) DO UPDATE SET
+          owner=excluded.owner,
+          title=excluded.title,
+          text=excluded.text,
+          url=excluded.url,
+          updated_at=excluded.updated_at
+        WHERE docs.owner!=excluded.owner
+           OR docs.title!=excluded.title
+           OR docs.text!=excluded.text
+           OR docs.url!=excluded.url
+           OR docs.updated_at!=excluded.updated_at
+    """
+    let params: Vec<bsqlite.OwnedVal> = [
+        text_val(doc.owner),
+        text_val(doc.source),
+        text_val(doc.source_id),
+        text_val(clean_title),
+        text_val(clean_body),
+        text_val(clean_url),
+        text_val(ts),
+    ]
+    let _ = db.exec_params(sql, params.view_of()) catch { e => fail .Sqlite(bsqlite.error_text(e)) }
+}
+
+test "store schema, FTS5 porter search, upsert dedup, and vector triggers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mentat-store")?
+        defer { tmp.close() catch { _ => {} } }
+        let db_path = std.path.join(tmp.path(), "test.sqlite3")
+        let db = open_rw(db_path)?
+        defer { db.close() }
+
+        upsert_doc(mut db, DocInput {
+            owner: "owner:mem",
+            source: "memory",
+            source_id: "doc-1",
+            title: "OAuth Token Refresh",
+            body: "Tokens were revoked early while rotating secret ghp_1234567890abcdefghijk",
+            url: "file:///tmp/doc-1.md",
+            updated_at: "2026-12-01T10:30:00Z",
+        })?
+
+        // Verify FTS5 Porter stemming ("revoking" matches "revoked") + redaction
+        let rs = db.query("SELECT d.id, d.text, bm25(hits, 3, 1) FROM hits JOIN docs d ON d.id = hits.rowid WHERE hits MATCH '\"revoking\" AND \"tokens\"'")?
+        assert rs.len() == 1
+        let doc_id = val_i64(rs.rows[0].vals[0].clone())
+        let stored_text = val_str(rs.rows[0].vals[1].clone())
+        assert stored_text.contains("[redacted token]")
+        assert !stored_text.contains("ghp_")
+
+        // Insert a vector row and confirm UPDATE OF text triggers deletion
+        let dummy_vec: Vec<u8> = Vec.filled(8, 1u8)
+        let vp: Vec<bsqlite.OwnedVal> = [int_val(doc_id), int_val(0), text_val("abc"), blob_val(move dummy_vec)]
+        db.exec_params("INSERT INTO doc_vectors(doc_id, chunk_idx, digest, vec) VALUES(?, ?, ?, ?)", vp.view_of())?
+        let vc1 = db.query("SELECT COUNT(*) FROM doc_vectors")?
+        assert val_i64(vc1.rows[0].vals[0].clone()) == 1
+
+        upsert_doc(mut db, DocInput {
+            owner: "owner:mem",
+            source: "memory",
+            source_id: "doc-1",
+            title: "OAuth Token Refresh",
+            body: "Updated body text without old content",
+            url: "file:///tmp/doc-1.md",
+            updated_at: "2026-12-02T10:30:00Z",
+        })?
+        let vc2 = db.query("SELECT COUNT(*) FROM doc_vectors")?
+        assert val_i64(vc2.rows[0].vals[0].clone()) == 0
+    }
+}
